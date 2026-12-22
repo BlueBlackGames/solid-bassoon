@@ -16,6 +16,19 @@ The mod only accepts adult characters: a check on the game's own data runs befor
 - Whose work this is: [CREDITS.md](CREDITS.md)
 - License: [GPL-3.0-or-later](LICENSE) for the code. The pictures and the animations have their own notes in [CREDITS.md](CREDITS.md).
 
+## What's new
+
+- Works together with VISE and Custom Radio, with its own "VISF Settings" page in the pause menu.
+- Hold aim on someone to choose an option from a list, with keyboard or controller.
+- In a parked car, hold a button to choose the front or back seat.
+- On-screen controls during a scene.
+- Pester pictures and app icons on the phone (needs VISE).
+- Health and special ability are refilled after a scene of 10 seconds or more.
+- Fixed: clothes and hair come back after a scene, and the right stick moves the camera in Game Camera.
+- Adults only: a check that is always on.
+
+More detail is in [CHANGES.md](CHANGES.md). The options are on with the included `mods.ini`.
+
 ## Features
 
 - Paired scenes for Jason and Lucia, together or with other adults: 142 positions in 15 animation packs, with smooth transitions and adjustable speed.
@@ -70,19 +83,30 @@ The first three pictures need `intimacy.focus_prompts` and `intimacy.focus_direc
 
 Close the game first. `VODKA` below is the folder with `vodka.exe`.
 
-1. **Back up.** Copy `VODKA\mods.ini`, `VODKA\intimacy-keys.ini`, `VODKA\mods\visf.dll` and `VODKA\mods\intimacy` somewhere else, those that exist.
-2. **Remove the original VISF DLL** (`bbc_mods.dll`), if you have it, after copying it too. Only one VISF can run. Do not delete `xinput1_4.dll` if you use VISE: VISE has a file with that name.
-3. Copy `release\visf.dll` to `VODKA\mods\visf.dll`.
-4. Copy `release\intimacy` into `VODKA\mods`, so that you have `VODKA\mods\intimacy\packs`, `VODKA\mods\intimacy\pester` and `VODKA\mods\intimacy\apps`. The animations are in `packs`; without them no scene can start.
-5. Copy `release\mods.ini` next to `vodka.exe`. VODKA does not come with this file; it is made for this mod, and without it VISF stays off. **If you already have a `mods.ini`, do not replace it:** add these lines to it. If it already has some of them, change those, because only the first line of each key counts.
+1. **Remove the original VISF DLL** (`bbc_mods.dll`), if you have it. Only one VISF can run. Do not delete `xinput1_4.dll` if you use VISE: VISE has a file with that name.
+2. Copy `release\visf.dll` to `VODKA\mods\visf.dll`.
+3. Copy `release\intimacy` into `VODKA\mods`, so that you have `VODKA\mods\intimacy\packs`, `VODKA\mods\intimacy\pester` and `VODKA\mods\intimacy\apps`. The animations are in `packs`; without them no scene can start.
+4. Copy `release\mods.ini` next to `vodka.exe`. VODKA does not come with this file; it is made for this mod, and without it VISF stays off. **If you already have a `mods.ini`, do not replace it:** add these lines to it. If it already has some of them, change those, because only the first line of each key counts.
 
    This file turns on the options you see in the screenshots. To turn one off, put `0`, or change it in the game. The values without the file are in [Settings](#settings-modsini).
 
-6. Start the game. The settings are in **Pause > VISF Settings**. The log is `VODKA\logs\visf.log`.
+5. Start the game and open the pause menu. If you see **VISF Settings**, the mod is installed. If not, look at the log: `VODKA\logs\visf.log`.
 
-**To uninstall**, delete `VODKA\mods\visf.dll`, and delete `VODKA\mods.ini` or, if other mods use it, only its `intimacy.` lines. Then put your copies back.
+**To uninstall**, delete `VODKA\mods\visf.dll`, and delete `VODKA\mods.ini` or, if other mods use it, only its `intimacy.` lines.
 
 VISF's `Pester-UI-Patcher.exe` is not needed for the pictures if you use VISE and turn on `intimacy.pester_photos`.
+
+## How to use it
+
+1. Play as Jason, outside missions and with nobody following you. Walk up to an adult woman on the street or in a club, with empty hands (no weapon).
+2. Hold aim on her from close by (right mouse button, or LT / L2). The options appear at the bottom right.
+3. Keep aiming and choose:
+   - **Smooth Flirt**: E, or D-pad right.
+   - **Bold Invite Home**: C, or right stick click (R3).
+4. She may say yes at once. If not, a short chat opens: pick the replies she likes to convince her. If she says no in the end, wait three minutes or try someone else.
+5. If she says yes, she follows you. Aim at her again to see the new options.
+
+You can change the keys in **Pause > VISF Settings**. All the controls are in [Controls](#controls).
 
 ## Settings (`mods.ini`)
 
