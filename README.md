@@ -30,13 +30,13 @@ The game is in Spanish in these pictures; the texts of the mod are in English. T
 | ![The player and a companion beside a blue car. The framed options end in Car Side, and Send Home (hold) is on Shift.](docs/images/focus-car-side.jpg) | ![The player and a companion sitting in a parked car. The framed options are Use Front Seat on X and Use Backseat on R.](docs/images/car-seats.jpg) |
 | The same options, for the spot beside you. | **X** front seat, **R** back seat. |
 
-The car picture shows the original's prompts. With `intimacy.focus_direct` they say "(hold)" and you hold the key for 3 seconds.
+The car picture shows the original's prompts. With `intimacy.focus_direct`, which the included `mods.ini` turns on, they say "(hold)" and you hold the key for 3 seconds.
 
 ![The settings page: a list of keyboard and mouse keybinds on the left and the help text of the selected one on the right.](docs/images/settings.jpg)
 
 **Pause > VISF Settings**: keys and options, with a help text for each one.
 
-The first three pictures need `intimacy.focus_prompts` and `intimacy.focus_direct`, which are off by default; see [Settings](#settings-modsini).
+The first three pictures need `intimacy.focus_prompts` and `intimacy.focus_direct`, which the included `mods.ini` turns on; see [Installation](#installation).
 
 ## What you need
 
@@ -58,22 +58,19 @@ Close the game first. `VODKA` below is the folder with `vodka.exe`.
 2. **Remove the original VISF DLL** (`bbc_mods.dll`), if you have it, after copying it too. Only one VISF can run. Do not delete `xinput1_4.dll` if you use VISE: VISE has a file with that name.
 3. Copy `release\visf.dll` to `VODKA\mods\visf.dll`.
 4. Copy `release\intimacy` into `VODKA\mods`, so that you have `VODKA\mods\intimacy\packs`, `VODKA\mods\intimacy\pester` and `VODKA\mods\intimacy\apps`. The animations are in `packs`; without them no scene can start.
-5. Open `VODKA\mods.ini` (create it if it is missing) and add at least:
+5. Copy `release\mods.ini` next to `vodka.exe`. VODKA does not come with this file; it is made for this mod, and without it VISF stays off. **If you already have a `mods.ini`, do not replace it:** add these lines to it. If it already has some of them, change those, because only the first line of each key counts.
 
-   ```ini
-   intimacy.enabled = 1
-   intimacy.pause_menu = 1
-   ```
+   This file turns on the options you see in the screenshots. To turn one off, put `0`, or change it in the game. The values without the file are in [Settings](#settings-modsini).
 
 6. Start the game. The settings are in **Pause > VISF Settings**. The log is `VODKA\logs\visf.log`.
 
-**To uninstall**, delete `VODKA\mods\visf.dll` and put your copies back.
+**To uninstall**, delete `VODKA\mods\visf.dll`, and delete `VODKA\mods.ini` or, if other mods use it, only its `intimacy.` lines. Then put your copies back.
 
 VISF's `Pester-UI-Patcher.exe` is not needed for the pictures if you use VISE and turn on `intimacy.pester_photos`.
 
 ## Settings (`mods.ini`)
 
-`1` is on, `0` is off. These are the values when the file says nothing.
+`1` is on, `0` is off. These are the values when there is no `mods.ini` or it does not have the key. The `mods.ini` in `release` turns on `intimacy.enabled` and every on/off option of the first table.
 
 Added by this fork:
 

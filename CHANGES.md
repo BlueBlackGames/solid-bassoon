@@ -10,6 +10,7 @@ This is a modified version of VISF `v0.1.25-wip` (commit `0cc2b84e7786a29900968e
 - With VISE, Pester, Fappages and Strangers are registered in its phone pages. Without VISE they work as before. (`vise_phone.rs`, new)
 - `intimacy.pause_menu`: the settings page works even if other mods use the same menu. The page and its row are now called "VISF Settings". (`src/pause_entries.rs`, `src/native_screen.rs`, `src/host.rs`)
 - Saving the settings only changes the lines you changed; comments, order and unknown keys stay. (`src/switches.rs`, `keybinds.rs`)
+- A ready-to-use `mods.ini` is included in `release`. It turns VISF and the new options on.
 
 ## Animations
 - The 15 animation packs of VISF `v0.1.25-wip` are included without changes, in `release/intimacy/packs`.

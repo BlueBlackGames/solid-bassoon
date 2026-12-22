@@ -6,6 +6,6 @@ mods/intimacy/Cargo.lock
 *.log
 *.bak
 *.tmp
-mods.ini
+/mods.ini
 intimacy-keys.ini
 /strangers/

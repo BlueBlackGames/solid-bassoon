@@ -4,11 +4,12 @@
 2. Remove the original VISF's bbc_mods.dll if you have it. Keep xinput1_4.dll if you use VISE.
 3. Copy visf.dll to mods\visf.dll, and this intimacy folder into mods, beside vodka.exe.
    It has the animations (packs) and the pictures (pester, apps).
-4. In mods.ini, beside vodka.exe, add:
-     intimacy.enabled = 1
-     intimacy.pause_menu = 1
-     intimacy.pester_photos = 1     (optional, the pictures; needs VISE)
+4. Copy mods.ini next to vodka.exe. VODKA does not come with this file; it is made for this mod,
+   and without it VISF stays off. It turns on the options you see in the screenshots.
+   If you already have a mods.ini, do not replace it: add these lines to it. If it already has
+   some of them, change those, because only the first line of each key counts.
 5. Start the game. Settings: Pause > VISF Settings. Log: logs\visf.log
 
-To uninstall, delete mods\visf.dll and put your copies back.
+To uninstall, delete mods\visf.dll, and delete mods.ini or, if other mods use it, only its
+"intimacy." lines. Then put your copies back.
 Controls, settings and limits: README.md. The source code is in the same repository.
