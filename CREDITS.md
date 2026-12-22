@@ -25,6 +25,8 @@ The texts of the MIT licenses are in [release/THIRD-PARTY-LICENSES.txt](release/
 
 These pictures are not ours, and the GPL of this repository's code is not a statement about them. The date text inside each PNG was removed; the pixels are unchanged.
 
+The logo and the banner in `docs/images` were made for this project. The screenshots there show the game, whose rights belong to their owners.
+
 ## Animations
 
 | Files | Author and source | License |

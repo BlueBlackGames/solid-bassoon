@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/images/logo.png" alt="VISF (VISE Compatible)" width="480">
+</p>
+
 > **18+ ONLY.** This mod contains explicit sexual content between fictional adults. Do not download it, use it or share it if you are under 18, or where such content is not allowed.
 
 # VISF-VISE-Port 1.0.0
@@ -11,6 +15,28 @@ The mod only accepts adult characters: a check on the game's own data runs befor
 - What changed: [CHANGES.md](CHANGES.md)
 - Whose work this is: [CREDITS.md](CREDITS.md)
 - License: [GPL-3.0-or-later](LICENSE) for the code. The pictures and the animations have their own notes in [CREDITS.md](CREDITS.md).
+
+## Screenshots
+
+The game is in Spanish in these pictures; the texts of the mod are in English. The pink frame marks what the mod adds. The other rows (SALUDAR, MOLESTAR, APACIGUAR, PROVOCAR) are the game's own. The titles and frames were added to the pictures afterwards.
+
+| Someone you meet | Someone who is with you |
+|---|---|
+| ![The player in front of a woman in a parking lot. The framed options are Bold Invite Home on C and Smooth Flirt on E.](docs/images/focus-stranger.jpg) | ![The player with a companion. The framed options are Have Sex (Her Outfit) on C, Have Sex (Nude) on E and Send Home (hold) on Shift.](docs/images/focus-companion.jpg) |
+| Hold aim with empty hands: **E** Smooth Flirt, **C** Bold Invite Home. | **E** or **C** to choose, hold **Shift** for one second to send her home. |
+
+| Next to a parked car | In a parked car |
+|---|---|
+| ![The player and a companion beside a blue car. The framed options end in Car Side, and Send Home (hold) is on Shift.](docs/images/focus-car-side.jpg) | ![The player and a companion sitting in a parked car. The framed options are Use Front Seat on X and Use Backseat on R.](docs/images/car-seats.jpg) |
+| The same options, for the spot beside you. | **X** front seat, **R** back seat. |
+
+The car picture shows the original's prompts. With `intimacy.focus_direct` they say "(hold)" and you hold the key for 3 seconds.
+
+![The settings page: a list of keyboard and mouse keybinds on the left and the help text of the selected one on the right.](docs/images/settings.jpg)
+
+**Pause > VISF Settings**: keys and options, with a help text for each one.
+
+The first three pictures need `intimacy.focus_prompts` and `intimacy.focus_direct`, which are off by default; see [Settings](#settings-modsini).
 
 ## What you need
 
