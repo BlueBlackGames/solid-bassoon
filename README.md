@@ -16,6 +16,22 @@ The mod only accepts adult characters: a check on the game's own data runs befor
 - Whose work this is: [CREDITS.md](CREDITS.md)
 - License: [GPL-3.0-or-later](LICENSE) for the code. The pictures and the animations have their own notes in [CREDITS.md](CREDITS.md).
 
+## Features
+
+- Paired scenes for Jason and Lucia, together or with other adults: 142 positions in 15 animation packs, with smooth transitions and adjustable speed.
+- Many places: beds, couches, chairs, tables, counters, walls and parked cars (front seat, back seat, hood, trunk and side).
+- Meet people: as Jason, flirt on the street and in clubs, and invite them home.
+- Phone apps: Pester (dating) and Fappages (escorts, or paying clients as Lucia), plus contacts and WhatUp! messages.
+- Jack of Hearts job: work at the strip club as Lucia, with pole dances, tips and private dances.
+- Street and apartment work as Lucia, with paying clients.
+- Scene cameras: orbit, first person, close-up and the game camera.
+- Move, rotate and adjust the scene while it plays.
+- Body physics, facial expressions and voices.
+- Outfits come back when the scene ends.
+- Keyboard and controller support, with vibration, DualSense haptics over USB, and keys you can change.
+
+Most of these features come from the original VISF by fxceless; they were not all tested in this fork. What this fork adds is in [CHANGES.md](CHANGES.md).
+
 ## Screenshots
 
 The game is in Spanish in these pictures; the texts of the mod are in English. The pink frame marks what the mod adds. The other rows (SALUDAR, MOLESTAR, APACIGUAR, PROVOCAR) are the game's own. The titles and frames were added to the pictures afterwards.
