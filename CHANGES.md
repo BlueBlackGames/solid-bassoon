@@ -11,6 +11,9 @@ This is a modified version of VISF `v0.1.25-wip` (commit `0cc2b84e7786a29900968e
 - `intimacy.pause_menu`: the settings page works even if other mods use the same menu. The page and its row are now called "VISF Settings". (`src/pause_entries.rs`, `src/native_screen.rs`, `src/host.rs`)
 - Saving the settings only changes the lines you changed; comments, order and unknown keys stay. (`src/switches.rs`, `keybinds.rs`)
 
+## Animations
+- The 15 animation packs of VISF `v0.1.25-wip` are included without changes, in `release/intimacy/packs`.
+
 ## Adults only (no switch)
 - One check, closed by default, before every partner, flirt, undress and scene. (`adult.rs`, new)
 - The one Pester profile whose model the game marks as a child's is never shown. In this repository its texts, outfit, body data and picture are also removed.

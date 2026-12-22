@@ -6,3 +6,8 @@ The VISF README describes the portraits as AI portraits.
 No explicit license found for the pictures themselves. Shared publicly by the modding community.
 They will be removed at the author's request.
 Changed here: only the date text inside each PNG was removed. The pixels are the same.
+
+packs\ (15 packs: 15 pack.json and 142 .panim)
+From: https://github.com/fxceless/VISF, version v0.1.25-wip, folder mods\intimacy\packs of its zip
+The original animators are not credited in the files. No explicit license found.
+They will be removed at the author's request. Not changed here.

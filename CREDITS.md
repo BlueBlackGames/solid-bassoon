@@ -25,9 +25,16 @@ The texts of the MIT licenses are in [release/THIRD-PARTY-LICENSES.txt](release/
 
 These pictures are not ours, and the GPL of this repository's code is not a statement about them. The date text inside each PNG was removed; the pixels are unchanged.
 
+## Animations
+
+| Files | Author and source | License |
+|---|---|---|
+| `release/intimacy/packs`, 15 packs: 15 `pack.json` and 142 `.panim` | Taken unchanged from VISF `v0.1.25-wip`, by fxceless. The original animators are not credited in the files. Some names in them may point to other people's work: two packs have "Billyy" in their name, and one position is labelled "SFM Doggy POV (Z1G3D 1:1)". We have not confirmed who made any of them. | No explicit license found; will be removed at the author's request. |
+
+These animations are not ours, and the GPL of this repository's code is not a statement about them.
+
 ## Not included
 
-- The animations (`.panim` packs). They come with the original VISF.
 - Files of the game. None are here.
 
 This project has no relation with Rockstar Games, Take-Two or the authors above. Names and trademarks belong to their owners. If something of yours is here and you want it changed or removed, open an issue.

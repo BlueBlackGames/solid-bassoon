@@ -10,7 +10,7 @@ The mod only accepts adult characters: a check on the game's own data runs befor
 
 - What changed: [CHANGES.md](CHANGES.md)
 - Whose work this is: [CREDITS.md](CREDITS.md)
-- License: [GPL-3.0-or-later](LICENSE) for the code. The pictures have their own note in [CREDITS.md](CREDITS.md).
+- License: [GPL-3.0-or-later](LICENSE) for the code. The pictures and the animations have their own notes in [CREDITS.md](CREDITS.md).
 
 ## What you need
 
@@ -18,7 +18,6 @@ The mod only accepts adult characters: a check on the game's own data runs befor
 |---|---|
 | Game version | 1.0.2.1. The addresses in the code are for that version only. |
 | [VODKA](https://github.com/skuza-oss/vodka) | Needed. |
-| Original VISF `v0.1.25-wip` zip | Needed for the animations (`mods\intimacy\packs`). They are not in this repository; without them no scene can start. |
 | [VISE](https://github.com/letilav0/VISE) | Optional. Without it the scene panel and the Pester pictures are not shown and the phone apps use VISF's own tiles. |
 
 **What was tested.** One person played this fork on one Windows PC: VODKA 0.9.0, VISE 0.9.5 and Custom Radio 1.9.2, with other mods loaded. The exact DLL in `release` had a short test in the game: the settings page, the options on a focused person, one scene and the Pester pictures. The longer test, with keyboard and with a controller, was done with the build before it. That build has the same code, except that 1.0.0 empties the data of one refused Pester profile, corrects two texts (the name in the log and one help line) and has no file paths inside. The automatic tests pass.
@@ -31,17 +30,16 @@ Close the game first. `VODKA` below is the folder with `vodka.exe`.
 
 1. **Back up.** Copy `VODKA\mods.ini`, `VODKA\intimacy-keys.ini`, `VODKA\mods\visf.dll` and `VODKA\mods\intimacy` somewhere else, those that exist.
 2. **Remove the original VISF DLL** (`bbc_mods.dll`), if you have it, after copying it too. Only one VISF can run. Do not delete `xinput1_4.dll` if you use VISE: VISE has a file with that name.
-3. Download `VISF-v0.1.25-wip.zip` from [VISF's releases](https://github.com/fxceless/VISF/releases) and copy its `mods\intimacy\packs` folder to `VODKA\mods\intimacy\packs`.
-4. Copy `release\visf.dll` to `VODKA\mods\visf.dll`.
-5. Copy `release\intimacy` into `VODKA\mods`, so that you have `VODKA\mods\intimacy\pester` and `VODKA\mods\intimacy\apps`.
-6. Open `VODKA\mods.ini` (create it if it is missing) and add at least:
+3. Copy `release\visf.dll` to `VODKA\mods\visf.dll`.
+4. Copy `release\intimacy` into `VODKA\mods`, so that you have `VODKA\mods\intimacy\packs`, `VODKA\mods\intimacy\pester` and `VODKA\mods\intimacy\apps`. The animations are in `packs`; without them no scene can start.
+5. Open `VODKA\mods.ini` (create it if it is missing) and add at least:
 
    ```ini
    intimacy.enabled = 1
    intimacy.pause_menu = 1
    ```
 
-7. Start the game. The settings are in **Pause > VISF Settings**. The log is `VODKA\logs\visf.log`.
+6. Start the game. The settings are in **Pause > VISF Settings**. The log is `VODKA\logs\visf.log`.
 
 **To uninstall**, delete `VODKA\mods\visf.dll` and put your copies back.
 
@@ -126,9 +124,11 @@ After the seat, each option shows its own button. The buttons use Xbox names.
 - If a row of the panel or a menu cannot be drawn, the mod falls back to the simpler prompts and writes the reason in the log.
 - One Pester profile of the original is deliberately empty and is never shown, so there are 49 women, not 50.
 
-## The pictures
+## The animations and pictures
 
-`release\intimacy` has 49 Pester portraits and 2 app icons, one portrait for each profile. The mod works without them: Pester then shows the game's own pictures. They come from [QQxiaoming/VISF-port-vise](https://github.com/QQxiaoming/VISF-port-vise); see [CREDITS.md](CREDITS.md).
+`release\intimacy\packs` has the 15 animation packs of VISF `v0.1.25-wip` (142 positions), unchanged. They are not ours, and we found no explicit license for them; see [CREDITS.md](CREDITS.md).
+
+`release\intimacy` also has 49 Pester portraits and 2 app icons, one portrait for each profile. The mod works without them: Pester then shows the game's own pictures. They come from [QQxiaoming/VISF-port-vise](https://github.com/QQxiaoming/VISF-port-vise); see [CREDITS.md](CREDITS.md).
 
 ## Building
 
