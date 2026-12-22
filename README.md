@@ -1,0 +1,148 @@
+> **18+ ONLY.** This mod contains explicit sexual content between fictional adults. Do not download it, use it or share it if you are under 18, or where such content is not allowed.
+
+# VISF-VISE-Port 1.0.0
+
+An unofficial fork of **[VISF (VI Sex Framework)](https://github.com/fxceless/VISF)** by fxceless, based on version [`v0.1.25-wip`](https://github.com/fxceless/VISF/tree/v0.1.25-wip) (commit `0cc2b84e7786a29900968e08cdf11bfa5c71e434`). It makes VISF start and work next to VISE and Custom Radio, and adds some optional features.
+
+It is not made, checked or supported by the author of VISF. Please do not report problems with this fork there.
+
+The mod only accepts adult characters: a check on the game's own data runs before every interaction and scene, and it has no switch.
+
+- What changed: [CHANGES.md](CHANGES.md)
+- Whose work this is: [CREDITS.md](CREDITS.md)
+- License: [GPL-3.0-or-later](LICENSE) for the code. The pictures have their own note in [CREDITS.md](CREDITS.md).
+
+## What you need
+
+| | |
+|---|---|
+| Game version | 1.0.2.1. The addresses in the code are for that version only. |
+| [VODKA](https://github.com/skuza-oss/vodka) | Needed. |
+| Original VISF `v0.1.25-wip` zip | Needed for the animations (`mods\intimacy\packs`). They are not in this repository; without them no scene can start. |
+| [VISE](https://github.com/letilav0/VISE) | Optional. Without it the scene panel and the Pester pictures are not shown and the phone apps use VISF's own tiles. |
+
+**What was tested.** One person played this fork on one Windows PC: VODKA 0.9.0, VISE 0.9.5 and Custom Radio 1.9.2, with other mods loaded. The exact DLL in `release` had a short test in the game: the settings page, the options on a focused person, one scene and the Pester pictures. The longer test, with keyboard and with a controller, was done with the build before it. That build has the same code, except that 1.0.0 empties the data of one refused Pester profile, corrects two texts (the name in the log and one help line) and has no file paths inside. The automatic tests pass.
+
+**What was not tested.** LARP, Linux, other versions of the game, VODKA, VISE or Custom Radio, and playing without VISE. Other mods may conflict.
+
+## Installation
+
+Close the game first. `VODKA` below is the folder with `vodka.exe`.
+
+1. **Back up.** Copy `VODKA\mods.ini`, `VODKA\intimacy-keys.ini`, `VODKA\mods\visf.dll` and `VODKA\mods\intimacy` somewhere else, those that exist.
+2. **Remove the original VISF DLL** (`bbc_mods.dll`), if you have it, after copying it too. Only one VISF can run. Do not delete `xinput1_4.dll` if you use VISE: VISE has a file with that name.
+3. Download `VISF-v0.1.25-wip.zip` from [VISF's releases](https://github.com/fxceless/VISF/releases) and copy its `mods\intimacy\packs` folder to `VODKA\mods\intimacy\packs`.
+4. Copy `release\visf.dll` to `VODKA\mods\visf.dll`.
+5. Copy `release\intimacy` into `VODKA\mods`, so that you have `VODKA\mods\intimacy\pester` and `VODKA\mods\intimacy\apps`.
+6. Open `VODKA\mods.ini` (create it if it is missing) and add at least:
+
+   ```ini
+   intimacy.enabled = 1
+   intimacy.pause_menu = 1
+   ```
+
+7. Start the game. The settings are in **Pause > VISF Settings**. The log is `VODKA\logs\visf.log`.
+
+**To uninstall**, delete `VODKA\mods\visf.dll` and put your copies back.
+
+VISF's `Pester-UI-Patcher.exe` is not needed for the pictures if you use VISE and turn on `intimacy.pester_photos`.
+
+## Settings (`mods.ini`)
+
+`1` is on, `0` is off. These are the values when the file says nothing.
+
+Added by this fork:
+
+| Key | Default | What it does |
+|---|---|---|
+| `intimacy.pause_menu` | 0 | Keeps the VISF Settings page when other mods use the pause menu too. Read when the game starts. |
+| `intimacy.focus_prompts` | 0 | Options appear when you hold aim on someone with empty hands. |
+| `intimacy.focus_direct` | 0 | Needs `focus_prompts`. The choices are the options themselves, on foot and in a parked car. Needed for the focus options with a controller. |
+| `intimacy.flirt_hold` | 0 | The person stands still during the flirt talk. |
+| `intimacy.street_follow` | 0 | People met on the street follow with direct orders. |
+| `intimacy.scene_prompts` | 0 | Three on-screen controls during a scene. |
+| `intimacy.scene_panel` | 0 | A panel with every control of the scene. Needs VISE. |
+| `intimacy.scene_panel.controls` | `auto` | `auto`, `keyboard` or `controller`. |
+| `intimacy.modal_names` | 0 | The partner dialog shows the person's name. |
+| `intimacy.pester_photos` | 0 | Pester pictures and app icons through VISE. |
+| `intimacy.scene_refill` | 0 | Fills health and the special ability after a scene of 10 seconds or more. |
+
+From the original:
+
+| Key | Default | | Key | Default |
+|---|---|---|---|---|
+| `intimacy.enabled` | 0 | | `intimacy.auto_undress` | 1 |
+| `intimacy.strangers` | 0 | | `intimacy.erect_pose` | 1 |
+| `intimacy.free_scene_movement` | 0 | | `intimacy.breast_physics` | 1 |
+| `intimacy.flirt` | 1 | | `intimacy.butt_physics` | 1 |
+| `intimacy.escort_dance` | 1 | | `intimacy.auto_size_align` | 1 |
+| `intimacy.escort_solicit` | 1 | | `intimacy.scene_camera` | 1 |
+| `intimacy.strip_club_job` | 1 | | `intimacy.scene_toasts` | 1 |
+| `intimacy.mandy_sink` | 1 | | `intimacy.ds_triggers` | 1 |
+| `intimacy.mandy_bootycall` | 1 | | `intimacy.partner_prompts` | 1 |
+| `intimacy.safehouse_interactions` | 1 | | | |
+
+`intimacy.strangers` saves a portrait taken from the game window. It stays on your PC, in the `strangers` folder.
+
+## Controls
+
+Defaults. All can be changed in VISF Settings or in `intimacy-keys.ini`. With the `vodka_safe` preset (`preset = vodka_safe`), F7 becomes F5 and F10 is not used, because VODKA uses both.
+
+| During a scene | Keyboard | Controller |
+|---|---|---|
+| End the scene | Backspace or F10 | LB + B |
+| Next / previous stage | `]` / `[` or PgUp / PgDn | LB + D-pad right / left |
+| Next / previous animation pack | `\` or Insert / Delete | LB + X / LB + A |
+| Faster / slower | `+` / `-` | LB + D-pad up / down |
+| Change camera | F6 | LB + RB |
+| Turn the camera | Mouse, or I J K L | Right stick |
+| Zoom | Wheel, or O / P | LT / RT |
+| Change undress level | F9 | LB + Y |
+| Move the scene | Numpad 4 6 8 2 7 9, `/`, `*` | Hold RB + sticks or D-pad |
+| Who is moved / reset position | Numpad 0 / Numpad 5 | reset: RB + left stick click |
+| Male angle | Numpad 1 / 3 | not set |
+| Fold the panel (fork) | Numpad `.` | none |
+
+| Outside a scene | Keyboard | Controller |
+|---|---|---|
+| Accept Mandy after her mission | the dialog, or F7 | the dialog |
+| Quick start with someone near | F8 | LB + D-pad up |
+
+| With `focus_prompts` and `focus_direct` (fork) | Keyboard | Controller |
+|---|---|---|
+| First option on the focused person | E | D-pad right |
+| Second option | C | Right stick click |
+| Send Home, hold one second | Shift | A |
+| In a parked car: front seat, hold 3 seconds | X | X |
+| In a parked car: back seat, hold 3 seconds | R | B |
+
+After the seat, each option shows its own button. The buttons use Xbox names.
+
+## Known limits
+
+- The original's own limits remain: it is a work in progress, bodies can clip, and only one companion follows at a time.
+- With keyboard and mouse, the mouse does not turn the camera while the scene uses Game Camera. Change camera with F6.
+- The panel shows PlayStation and Xbox names together, because the mod does not know which controller you have.
+- If a row of the panel or a menu cannot be drawn, the mod falls back to the simpler prompts and writes the reason in the log.
+- One Pester profile of the original is deliberately empty and is never shown, so there are 49 women, not 50.
+
+## The pictures
+
+`release\intimacy` has 49 Pester portraits and 2 app icons, one portrait for each profile. The mod works without them: Pester then shows the game's own pictures. They come from [QQxiaoming/VISF-port-vise](https://github.com/QQxiaoming/VISF-port-vise); see [CREDITS.md](CREDITS.md).
+
+## Building
+
+You need Windows, Rust 1.88 or later (made with 1.100.1, `x86_64-pc-windows-msvc`) and the Visual Studio 2022 C++ build tools. In PowerShell, from this folder:
+
+```powershell
+$env:CARGO_TARGET_DIR = "$env:TEMP\visf-target"
+# Optional: keeps your own folders out of the DLL.
+$env:CARGO_ENCODED_RUSTFLAGS = "--remap-path-prefix=$PWD=visf", "--remap-path-prefix=$env:USERPROFILE\.cargo=cargo", "--remap-path-prefix=$env:USERPROFILE\.rustup=rustup" -join [char]0x1f
+cd payload
+cargo test --release --lib --locked -- --test-threads=1
+cargo build --release --locked
+```
+
+The result is `bbc_mods.dll` in `visf-target\release`; rename it to `visf.dll`. The other tests run with `cargo test --release --lib` in the main folder and in `mods\intimacy`. In `payload`, keep `--test-threads=1`: those tests patch code in memory and, run at the same time, the test program sometimes crashes. Without `--lib` the documentation tests fail, as in the original.
+
+`loader` is the original's `xinput1_4.dll` loader. It is not needed with VODKA and is not in `release`.
