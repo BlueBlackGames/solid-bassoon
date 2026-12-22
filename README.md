@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/images/logo.png" alt="VISF (VISE Compatible)" width="480">
+  <img src="docs/images/logo-round.png" alt="VISF (VISE Compatible)" width="480">
 </p>
 
 > **18+ ONLY.** This mod contains explicit sexual content between fictional adults. Do not download it, use it or share it if you are under 18, or where such content is not allowed.
