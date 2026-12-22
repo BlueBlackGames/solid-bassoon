@@ -44,7 +44,7 @@ The first three pictures need `intimacy.focus_prompts` and `intimacy.focus_direc
 |---|---|
 | Game version | 1.0.2.1. The addresses in the code are for that version only. |
 | [VODKA](https://github.com/skuza-oss/vodka) | Needed. |
-| [VISE](https://github.com/letilav0/VISE) | Optional. Without it the scene panel and the Pester pictures are not shown and the phone apps use VISF's own tiles. |
+| [VISE](https://github.com/letilav0/VISE) | Recommended. Without it the scene panel and the Pester pictures are not shown and the phone apps use VISF's own tiles. |
 
 **What was tested.** One person played this fork on one Windows PC: VODKA 0.9.0, VISE 0.9.5 and Custom Radio 1.9.2, with other mods loaded. The exact DLL in `release` had a short test in the game: the settings page, the options on a focused person, one scene and the Pester pictures. The longer test, with keyboard and with a controller, was done with the build before it. That build has the same code, except that 1.0.0 empties the data of one refused Pester profile, corrects two texts (the name in the log and one help line) and has no file paths inside. The automatic tests pass.
 
