@@ -283,7 +283,7 @@ mod tests {
         let put = |spot| if kept { None } else { Some(spot) };
         let e = EXITS.unwrap();
         let at = Vec3::new(0.0, 0.0, 5.0);
-        crate::undress::request_lock_actors(a, at, 0.0, b, at, 0.0, put(e.0), put(e.1), true);
+        crate::undress::request_lock_actors(a, at, 0.0, b, at, 0.0, put(e.0), put(e.1), None, true);
         crate::undress::pump_under_natives_lock();
         sim::off_the_seats();
         sim::take_calls();

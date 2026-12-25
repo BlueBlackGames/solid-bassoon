@@ -343,12 +343,12 @@ pub unsafe extern "system" fn DllMain(hinst: HMODULE, reason: u32, _reserved: *m
         SELF_MODULE.store(hinst as usize, Ordering::Release);
         unsafe { DisableThreadLibraryCalls(hinst) };
         if is_xinput_loader_active() {
-            crate::boot_note("VISF 0.1.25 (VISF-VISE-Port 1.0.0) loaded; VISF's own xinput1_4.dll is active and must start it");
+            crate::boot_note("VISF 0.1.33 (VISF-VISE-Port 1.1.0) loaded; VISF's own xinput1_4.dll is active and must start it");
         } else if !is_gui_launcher_host() {
             if unsafe { patch_host_iat_load_library_ex_w() } {
-                crate::boot_note("VISF 0.1.25 (VISF-VISE-Port 1.0.0) loaded; waiting for the runner to load the game");
+                crate::boot_note("VISF 0.1.33 (VISF-VISE-Port 1.1.0) loaded; waiting for the runner to load the game");
             } else {
-                crate::boot_note("VISF 0.1.25 (VISF-VISE-Port 1.0.0) loaded, but the runner does not import LoadLibraryExW; VISF will not start");
+                crate::boot_note("VISF 0.1.33 (VISF-VISE-Port 1.1.0) loaded, but the runner does not import LoadLibraryExW; VISF will not start");
             }
         }
     }

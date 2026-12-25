@@ -6,7 +6,7 @@ This is a fork. Most of the code is not ours.
 
 | Project | What is used | License |
 |---|---|---|
-| [VISF](https://github.com/fxceless/VISF) by fxceless, `v0.1.25-wip` | The whole base: `src`, `payload`, `loader`, `mods/intimacy`, and the two Strangers textures in `mods/intimacy/assets/strangers` | GPL-3.0-or-later |
+| [VISF](https://github.com/fxceless/VISF) by fxceless, `v0.1.33-wip` (commit `22cf346b156fc13e710edbd44a53eeb64b3e4e7d`) | The whole base: `src`, `payload`, `loader`, `mods/intimacy`, and the two Strangers textures in `mods/intimacy/assets/strangers`. Version 1.0.0 of this fork started from `v0.1.25-wip`; version 1.1.0 updates it to `v0.1.33-wip`, including the Siren app and the guest code written by mxft, Kino141 and the other contributors named in upstream's changelog. | GPL-3.0-or-later |
 | [VISF-port-vise](https://github.com/QQxiaoming/VISF-port-vise) by QQxiaoming, commit `da99937c13d9810d1874ef208f3b5ddf27536767` | How the phone apps register with VISE (`vise_phone.rs`), showing pictures through VISE (`photos.rs`), direct orders for people met on the street (`street_follow.rs`), holding reactions during a talk (`flirt.rs`). Written again here, following its code. | GPL-3.0-or-later |
 | [Hot CofVIe](https://git.gtahub.st/Oselot/Hot-CofVIe) 1.4.0 | The tests of the adults-only check (`adult.rs`, after `plugin/core_engine.inl`) and what holding the focus needs (`focus.rs`, after `plugin/core_select.inl`) | GPL-3.0-or-later |
 | [mod-appearance-menu](https://github.com/viper-mods/mod-appearance-menu) by viper-mods | The adult-model test, by way of Hot CofVIe | GPL-3.0-or-later |
@@ -31,7 +31,7 @@ The logo and the banner in `docs/images` were made for this project. The screens
 
 | Files | Author and source | License |
 |---|---|---|
-| `release/intimacy/packs`, 15 packs: 15 `pack.json` and 142 `.panim` | Taken unchanged from VISF `v0.1.25-wip`, by fxceless. The original animators are not credited in the files. Some names in them may point to other people's work: two packs have "Billyy" in their name, and one position is labelled "SFM Doggy POV (Z1G3D 1:1)". We have not confirmed who made any of them. | No explicit license found; will be removed at the author's request. |
+| `release/intimacy/packs`, 25 packs: 25 `pack.json` and 196 `.panim` | Taken unchanged from VISF `v0.1.33-wip`, by fxceless (version 1.0.0 of this fork had the 15 packs of `v0.1.25-wip`). The original animators are not credited in the files. Some names in them may point to other people's work: two packs have "Billyy" in their name, and one position is labelled "SFM Doggy POV (Z1G3D 1:1)". We have not confirmed who made any of them. | No explicit license found; will be removed at the author's request. |
 
 These animations are not ours, and the GPL of this repository's code is not a statement about them.
 

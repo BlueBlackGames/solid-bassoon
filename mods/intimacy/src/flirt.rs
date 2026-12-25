@@ -35,8 +35,10 @@ use crate::rva::{
     entity_world_pos, entity_yaw, for_each_live_ped, get_anim_clip_locked, get_interior_at_coords,
     has_anim_dict_loaded_locked, interior_proxy_info, is_cellphone_active, is_jason_ped, is_lucia_ped, is_mandy_ped,
     is_on_mission, is_ped_dead_or_dying, is_ped_female_human, is_ped_live, local_player_ped, ped_current_vehicle,
-    request_anim_dict_locked, is_script_task_active_locked, set_ped_blocking_non_temp_events_locked,
-    task_scripted_anim_locked, task_turn_ped_to_face_entity_locked, task_wander_standard_locked,
+    ActiveProtagonist, is_ped_male_human, is_script_task_active_locked,
+    request_anim_dict_locked, set_ped_blocking_non_temp_events_locked,
+    task_follow_nav_mesh_to_coord_locked, task_scripted_anim_locked,
+    task_turn_ped_to_face_entity_locked, task_wander_standard_locked,
 };
 
 // ============================================================================
@@ -210,9 +212,19 @@ const CHAT_LINES: &[ChatLine] = &[
 /// Interest she needs for a yes; at 0 it's a final no.
 const CHAT_INTEREST_GOAL: u8 = 4;
 
+pub(super) fn is_flirt_target(flirter: ActiveProtagonist, ped: usize) -> bool {
+    match flirter {
+        ActiveProtagonist::Jason => is_ped_female_human(ped) && !is_lucia_ped(ped) && !is_mandy_ped(ped),
+        ActiveProtagonist::Lucia => is_ped_male_human(ped) && !is_jason_ped(ped),
+    }
+}
+
 const FLIRT_MAX_DIST_M: f32 = 3.2;
 const FLIRT_MAX_DZ_M: f32 = 1.8;
 const FLIRT_MIN_FACING_DOT: f32 = 0.25;
+const AMBIENT_APPROACH_ABORT_DIST_M: f32 = 25.0;
+const AMBIENT_APPROACH_TIMEOUT_MS: u64 = 12_000;
+const AMBIENT_ACCEPT_BONUS_PCT: u32 = 15;
 const FLIRT_ABORT_DIST_M: f32 = 6.5;
 const REJECT_COOLDOWN_MS: u64 = 180_000; // 3 minutes per rejected ped handle
 const REACTION_ACCEPT_DURATION_MS: u64 = 1_800;
@@ -445,9 +457,23 @@ pub fn acceptance_chance_pct(diff: FlirtDifficulty, is_club: bool, approach: Fli
     }
 }
 
+fn effective_acceptance_chance_pct(
+    diff: FlirtDifficulty,
+    is_club: bool,
+    approach: FlirtApproach,
+    initiated_by_her: bool,
+) -> u32 {
+    let base = acceptance_chance_pct(diff, is_club, approach);
+    if is_club && initiated_by_her && approach != FlirtApproach::WalkAway {
+        (base + AMBIENT_ACCEPT_BONUS_PCT).min(100)
+    } else {
+        base
+    }
+}
+
 /// Pure deterministic mixer producing `0..100` from live session entropy (`now_ms`, `handle`, `salt`).
 #[inline]
-fn roll_0_99(now_ms: u64, handle: u32, salt: u64) -> u32 {
+pub(super) fn roll_0_99(now_ms: u64, handle: u32, salt: u64) -> u32 {
     let mut x = now_ms
         .wrapping_mul(0x9E37_79B9_7F4A_7C15)
         .wrapping_add((handle as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
@@ -582,6 +608,7 @@ impl Chat {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FlirtPhase {
     Idle,
+    Approaching { started_ms: u64 },
     /// Native 3-choice `ModalDialogFeed` is open while Jason & the woman face each other.
     Choosing {
         started_ms: u64,
@@ -593,21 +620,21 @@ enum FlirtPhase {
     },
 }
 
-struct CooldownList {
+pub(super) struct CooldownList {
     entries: Vec<(u32, u64)>, // (entity_handle, expires_at_ms)
 }
 
 impl CooldownList {
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self { entries: Vec::new() }
     }
 
-    fn is_cooled_down(&mut self, handle: u32, now_ms: u64) -> bool {
+    pub(super) fn is_cooled_down(&mut self, handle: u32, now_ms: u64) -> bool {
         self.entries.retain(|&(_, exp)| exp > now_ms);
         self.entries.iter().any(|&(h, _)| h == handle)
     }
 
-    fn record(&mut self, handle: u32, now_ms: u64) {
+    pub(super) fn record(&mut self, handle: u32, now_ms: u64) {
         self.entries.retain(|&(h, exp)| h != handle && exp > now_ms);
         if self.entries.len() >= 32 {
             self.entries.remove(0);
@@ -638,6 +665,10 @@ struct FlirtState {
     jason_anim: Option<PendingAnim>,
     target_anim: Option<PendingAnim>,
     chat: Option<Chat>,
+    ambient: crate::ambient::Schedule,
+    ambient_initiated: bool,
+    ambient_last_cmd_ms: u64,
+    last_face_ms: u64,
     cooldowns: CooldownList,
     hold: Option<Hold>,
 }
@@ -664,10 +695,18 @@ impl FlirtState {
             jason_anim: None,
             target_anim: None,
             chat: None,
+            ambient: crate::ambient::Schedule::new(),
+            ambient_initiated: false,
+            ambient_last_cmd_ms: 0,
+            last_face_ms: 0,
             cooldowns: CooldownList::new(),
             hold: None,
         }
     }
+}
+
+pub fn is_in_progress() -> bool {
+    STATE.try_lock().map_or(true, |st| st.phase != FlirtPhase::Idle || st.pending_start_flirt)
 }
 
 static STATE: Mutex<FlirtState> = Mutex::new(FlirtState::new());
@@ -765,10 +804,14 @@ pub fn tick_frame(foreground: bool, game_paused: bool, scene_active: bool) {
     }
 
     if st.phase != FlirtPhase::Idle {
-        // Active Choosing / Reacting phases run on script thread; abort if player walks far away.
+        let limit = if matches!(st.phase, FlirtPhase::Approaching { .. }) {
+            AMBIENT_APPROACH_ABORT_DIST_M
+        } else {
+            FLIRT_ABORT_DIST_M
+        };
         if let (Some(ppos), Some(tpos)) = (entity_world_pos(player), entity_world_pos(st.target_ped)) {
             let said_yes = matches!(st.phase, FlirtPhase::Reacting { accepted: true, .. });
-            let max = if said_yes && hold_enabled() { YES_MAX_DIST_M } else { FLIRT_ABORT_DIST_M };
+            let max = if said_yes && hold_enabled() { YES_MAX_DIST_M } else { limit };
             if !is_ped_live(st.target_ped) || is_ped_dead_or_dying(st.target_ped) {
                 st.abort("she is dead or gone");
             } else if ppos.dist(tpos) > max {
@@ -838,6 +881,26 @@ pub fn tick_frame(foreground: bool, game_paused: bool, scene_active: bool) {
             best = Some((score, ped, handle));
         }
     });
+
+    // Preserve proximity-based manual interaction priority on standalone VISF.
+    if best.is_none() && !st.prompt_visible && !st.pending_start_flirt && !st.pending_abort
+        && crate::ambient::enabled() && crate::game_is_foreground()
+    {
+        let FlirtState { ambient, cooldowns, .. } = &mut *st;
+        if let Some(candidate) = ambient.poll(now, ActiveProtagonist::Jason, player, ppos, cooldowns) {
+            st.candidate_ped = 0;
+            st.candidate_handle = 0;
+            st.candidate_club = None;
+            st.target_ped = candidate.ped;
+            st.target_handle = candidate.handle;
+            st.target_club = candidate.club;
+            st.ambient_initiated = true;
+            st.ambient_last_cmd_ms = 0;
+            st.phase = FlirtPhase::Approaching { started_ms: now };
+            HAS_SCRIPT_WORK.store(true, Ordering::Release);
+            return;
+        }
+    }
 
     let (new_ped, new_handle) = best.map_or((0, 0), |(_, p, h)| (p, h));
     if new_ped != st.candidate_ped || new_handle != st.candidate_handle || club != st.candidate_club {
@@ -952,7 +1015,7 @@ fn finish_cleanup_locked(st: &mut FlirtState, clear_protection: bool, why: &str)
         crate::undress::set_protected_companion_ped(0);
     }
     if matches!(st.phase, FlirtPhase::Choosing { .. }) {
-        crate::native_ui::dismiss_kitchen_choice_modal();
+        crate::native_ui::cancel_offer_modal(false);
     }
     // A chat that ends without a yes, however it ended, is a no for now.
     if st.chat.take().is_some() {
@@ -973,6 +1036,9 @@ fn finish_cleanup_locked(st: &mut FlirtState, clear_protection: bool, why: &str)
     st.pending_abort = false;
     st.jason_anim = None;
     st.target_anim = None;
+    st.ambient_initiated = false;
+    st.ambient_last_cmd_ms = 0;
+    st.last_face_ms = 0;
 }
 
 /// Script-thread pump called from `undress::hook_unlock` under `RVA_NATIVES_LOCK`.
@@ -996,7 +1062,9 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
     LAST_PUMP_MS.store(now_ms, Ordering::Relaxed);
 
     // 0. Abort / disable cleanup
-    if st.pending_abort || !crate::is_enabled() || !is_enabled() {
+    if st.pending_abort || !crate::is_enabled() || !is_enabled()
+        || (st.ambient_initiated && (!crate::ambient::enabled() || crate::is_scene_active()))
+    {
         let should_clear_prot = crate::bootycall::active_companion_ped().is_none();
         let why = std::mem::take(&mut st.abort_why);
         finish_cleanup_locked(&mut st, should_clear_prot, if why.is_empty() { "switched off" } else { &why });
@@ -1004,6 +1072,24 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
         st.candidate_handle = 0;
         HAS_SCRIPT_WORK.store(false, Ordering::Release);
         return;
+    }
+
+    // A candidate is only a pointer and generation until this script-thread check.
+    // Repeat on every pump, including dialog choices and companion handoff.
+    if st.ambient_initiated {
+        let handle = st.target_handle;
+        if !unsafe { crate::ambient::eligible_locked(ActiveProtagonist::Jason, st.target_ped, handle) } {
+            st.ambient.skip(handle, now_ms);
+            tracing::info!("intimacy/ambient: skipped ineligible club approach handle={handle:#x}");
+            finish_cleanup_locked(&mut st, crate::bootycall::active_companion_ped().is_none(), "ambient approach no longer allowed");
+            HAS_SCRIPT_WORK.store(false, Ordering::Release);
+            return;
+        }
+        if matches!(st.phase, FlirtPhase::Approaching { .. }) && st.ambient_last_cmd_ms == 0 {
+            st.ambient.started(now_ms, ActiveProtagonist::Jason);
+            crate::undress::set_protected_companion_ped(st.target_ped);
+            tracing::info!("intimacy/ambient: started club approach handle={handle:#x}");
+        }
     }
 
     // A despawned NPC's address may already have been reused while the modal was open.
@@ -1054,7 +1140,7 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
         }
         let is_club = st.target_club.is_some();
         if st.opener.is_none() {
-            crate::native_ui::open_flirt_choice_modal(is_club, st.target_club);
+            crate::native_ui::open_flirt_choice_modal(is_club, st.target_club, false);
         }
         st.phase = FlirtPhase::Choosing { started_ms: now_ms };
         st.started_ms = now_ms;
@@ -1091,8 +1177,13 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
             || entity_handle(target) != Some(st.target_handle)
         {
             if is_ped_live(target) && entity_handle(target) == Some(st.target_handle) && !is_ped_dead_or_dying(target) {
-                unsafe {
-                    let _ = task_wander_standard_locked(target, DEFAULT_NAVMESH_FINAL_HEADING, 0);
+                if st.ambient_initiated {
+                    let handle = st.target_handle;
+                    st.cooldowns.record(handle, now_ms);
+                } else {
+                    unsafe {
+                        let _ = task_wander_standard_locked(target, DEFAULT_NAVMESH_FINAL_HEADING, 0);
+                    }
                 }
             }
             finish_cleanup_locked(&mut st, true, if approach == FlirtApproach::WalkAway { "he walked away" } else { "she is gone" });
@@ -1107,7 +1198,7 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
         let chance = match chat_answer {
             Some((_, ChatResult::Won)) => 100,
             Some(_) => 0,
-            None => acceptance_chance_pct(diff, is_club, approach),
+            None => effective_acceptance_chance_pct(diff, is_club, approach, st.ambient_initiated),
         };
         st.roll_counter = st.roll_counter.wrapping_add(1);
         let roll = roll_0_99(now_ms, st.target_handle, st.roll_counter);
@@ -1214,7 +1305,83 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
                 HAS_SCRIPT_WORK.store(false, Ordering::Release);
             }
         }
+        FlirtPhase::Approaching { started_ms } => {
+            let player = match local_player_ped().filter(|&p| is_ped_live(p)) {
+                Some(p) => p,
+                None => {
+                    finish_cleanup_locked(&mut st, true, "no player");
+                    HAS_SCRIPT_WORK.store(false, Ordering::Release);
+                    return;
+                }
+            };
+            let target = st.target_ped;
+            // Fork: no approach from anyone the adults-only check turns away.
+            if !crate::adult::ok(target, "ambient approach") {
+                finish_cleanup_locked(&mut st, true, "she is not allowed");
+                HAS_SCRIPT_WORK.store(false, Ordering::Release);
+                return;
+            }
+            let (Some(ppos), Some(tpos)) = (entity_world_pos(player), entity_world_pos(target)) else {
+                finish_cleanup_locked(&mut st, true, "she or the player is gone");
+                HAS_SCRIPT_WORK.store(false, Ordering::Release);
+                return;
+            };
+            let dist = ppos.dist_2d(tpos);
+            let elapsed = now_ms.saturating_sub(started_ms);
+            if dist > AMBIENT_APPROACH_ABORT_DIST_M || elapsed >= AMBIENT_APPROACH_TIMEOUT_MS {
+                tracing::info!(
+                    "intimacy/flirt: ambient woman approach timed out/aborted (dist={dist:.1}m, elapsed={elapsed}ms)"
+                );
+                finish_cleanup_locked(&mut st, true, "approach timed out");
+                HAS_SCRIPT_WORK.store(false, Ordering::Release);
+                return;
+            }
+            if dist <= 3.6 && !crate::native_ui::is_modal_open() {
+                // Don't interrupt the player's input to force a turn.
+                unsafe {
+                    let _ = task_turn_ped_to_face_entity_locked(target, player, crate::ambient::COMMAND_MS);
+                }
+                st.last_face_ms = now_ms;
+                crate::native_ui::open_flirt_choice_modal(true, st.target_club, true);
+                st.phase = FlirtPhase::Choosing { started_ms: now_ms };
+                tracing::info!(
+                    "intimacy/flirt: ambient woman reached Jason (ped={target:#x}, handle={:#x}, club={:?}) -> modal",
+                    st.target_handle,
+                    st.target_club
+                );
+                return;
+            }
+            if st.ambient_last_cmd_ms == 0 || now_ms.saturating_sub(st.ambient_last_cmd_ms) >= 1_200 {
+                let Some((wpos, wyaw)) = crate::ambient::walk_target(ppos, tpos, crate::rva::probe_clear_floor) else {
+                    tracing::warn!("intimacy/flirt: no clear approach floor near {ppos:?}, NPC at {tpos:?}");
+                    finish_cleanup_locked(&mut st, true, "no clear floor to walk to");
+                    HAS_SCRIPT_WORK.store(false, Ordering::Release);
+                    return;
+                };
+                let remaining = AMBIENT_APPROACH_TIMEOUT_MS.saturating_sub(elapsed) as i32;
+                let ok = unsafe {
+                    task_follow_nav_mesh_to_coord_locked(target, wpos, 1.25, remaining.min(crate::ambient::COMMAND_MS), 1.5, wyaw)
+                };
+                if !ok {
+                    finish_cleanup_locked(&mut st, true, "she cannot walk over");
+                    HAS_SCRIPT_WORK.store(false, Ordering::Release);
+                    return;
+                }
+                if st.ambient_last_cmd_ms == 0 {
+                    crate::undress::request_toast("SHE'S INTERESTED", "A woman is walking over to you...", 3.0);
+                }
+                st.ambient_last_cmd_ms = now_ms;
+            }
+        }
         FlirtPhase::Choosing { started_ms } => {
+            if st.ambient_initiated && now_ms.saturating_sub(st.last_face_ms) >= 1_200
+                && let Some(player) = local_player_ped().filter(|&p| is_ped_live(p))
+            {
+                st.last_face_ms = now_ms;
+                unsafe {
+                    let _ = task_turn_ped_to_face_entity_locked(st.target_ped, player, crate::ambient::COMMAND_MS);
+                }
+            }
             // Allow 600 ms grace for `post_modal_dialog_locked` to open before checking external dismiss.
             if now_ms.saturating_sub(started_ms) >= 600
                 && !crate::native_ui::is_modal_open()
@@ -1279,7 +1446,7 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
                         "intimacy/flirt: reaction complete -> handed ped={target:#x} to bootycall as '{display_name}'"
                     );
                 } else {
-                    if is_ped_live(target) && entity_handle(target) == Some(handle) {
+                    if !st.ambient_initiated && is_ped_live(target) && entity_handle(target) == Some(handle) {
                         unsafe {
                             clear_ped_tasks_real_locked(target);
                             let _ = task_wander_standard_locked(target, DEFAULT_NAVMESH_FINAL_HEADING, 0);
@@ -1297,6 +1464,7 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
 pub fn sim_phase() -> &'static str {
     match STATE.lock().unwrap().phase {
         FlirtPhase::Idle => "idle",
+        FlirtPhase::Approaching { .. } => "approaching",
         FlirtPhase::Choosing { .. } => "choosing",
         FlirtPhase::Reacting { .. } => "reacting",
     }
@@ -1317,6 +1485,42 @@ mod tests {
         assert_eq!(club_name_for_arch_key(0x5A92_3C16_08FC_EFB5), Some("Vice Strip Club"));
         assert_eq!(club_name_for_arch_key(0), None);
         assert_eq!(club_name_for_arch_key(0x1234_5678), None);
+    }
+
+    #[test]
+    fn cancelled_approach_forgets_target_and_pending_choice() {
+        let mut st = FlirtState::new();
+        st.phase = FlirtPhase::Approaching { started_ms: 100 };
+        st.target_ped = 123;
+        st.target_handle = 42;
+        st.pending_approach = Some(FlirtApproach::Bold);
+        st.ambient_initiated = true;
+        st.ambient_last_cmd_ms = 120;
+        finish_cleanup_locked(&mut st, true, "ambient offer ended");
+        assert_eq!(st.phase, FlirtPhase::Idle);
+        assert_eq!((st.target_ped, st.target_handle, st.ambient_last_cmd_ms), (0,0,0));
+        assert!(st.pending_approach.is_none() && !st.ambient_initiated);
+    }
+
+    #[test]
+    fn ambient_initiated_bonus_increases_acceptance_capped_at_100() {
+        for opener in [FlirtApproach::Smooth, FlirtApproach::Bold] {
+            let base = acceptance_chance_pct(FlirtDifficulty::Normal, true, opener);
+            assert_eq!(effective_acceptance_chance_pct(FlirtDifficulty::Normal, true, opener, false), base);
+            assert_eq!(effective_acceptance_chance_pct(FlirtDifficulty::Normal, true, opener, true), base + 15);
+            assert_eq!(
+                effective_acceptance_chance_pct(FlirtDifficulty::Normal, false, opener, true),
+                acceptance_chance_pct(FlirtDifficulty::Normal, false, opener)
+            );
+        }
+        assert_eq!(
+            effective_acceptance_chance_pct(FlirtDifficulty::AlwaysYes, true, FlirtApproach::Bold, true),
+            100
+        );
+        assert_eq!(
+            effective_acceptance_chance_pct(FlirtDifficulty::Normal, true, FlirtApproach::WalkAway, true),
+            0
+        );
     }
 
     #[test]

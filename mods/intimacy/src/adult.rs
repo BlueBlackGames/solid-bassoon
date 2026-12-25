@@ -279,7 +279,7 @@ mod tests {
             let look = FemaleNudeProfile::lucia_default();
             let near = || crate::rva::find_nearest_ped(jason, Vec3::new(0.0, 0.0, 5.0), 10.0).map(|p| p.0);
             let scene = |a, b| crate::start_scene(
-                a, b, false, Vec3::ZERO, 0.0, false, crate::OutfitChoice::Auto, None, None, None, None,
+                None, a, b, false, Vec3::ZERO, 0.0, false, crate::OutfitChoice::Auto, None, None, None, None,
             );
 
             // An adult gets through all of them (there are no scene packs here, so the scene itself stops later).

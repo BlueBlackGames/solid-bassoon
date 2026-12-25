@@ -129,12 +129,14 @@ enum Source {
     Mod(&'static str),
     /// A mod's multi-value row, by its key.
     ModChoice(&'static str),
+    /// A mod's numeric slider, by its key.
+    ModSlider(&'static str),
 }
 
 #[derive(Clone)]
 struct Row {
     source: Source,
-    values: Vec<String>,
+    value_count: usize,
     current: usize,
     switch: bool,
     /// For a switch: which value means on.
@@ -193,7 +195,30 @@ fn push_choice_row(
         source: Source::ModChoice(c.key),
         on_index: 0,
         current,
-        values,
+        value_count: values.len(),
+        switch: false,
+        enabled: true,
+        label_slot,
+        desc_slot,
+    });
+}
+
+fn push_slider_row(
+    next: &mut u32,
+    s: switches::SliderEntry,
+    target_rows: &mut Vec<usize>,
+    screen: &mut Screen,
+) {
+    let current = s.index_of(s.get());
+    let label = format!("{}: {}{}", s.label, s.value_at(current), s.suffix);
+    let label_slot = alloc_slot(next, &label);
+    let desc_slot = alloc_slot(next, s.help);
+    target_rows.push(screen.rows.len());
+    screen.rows.push(Row {
+        source: Source::ModSlider(s.key),
+        on_index: 0,
+        current,
+        value_count: s.max_steps() + 1,
         switch: false,
         enabled: true,
         label_slot,
@@ -214,7 +239,7 @@ fn push_switch_row(
     screen.rows.push(Row {
         source: Source::Mod(t.key),
         on_index: 1,
-        values: vec!["Off".to_owned(), "On".to_owned()],
+        value_count: 2,
         current: usize::from(on),
         switch: true,
         enabled: true,
@@ -229,7 +254,7 @@ fn build(kind: u32) -> Screen {
     let mut next = FIRST_DYNAMIC_SLOT;
     let mut screen = Screen { kind, ..Default::default() };
     if kind == SCREEN_MODS {
-        for (group, list, choices) in switches::tabs() {
+        for (group, list, choices, sliders) in switches::tabs() {
             let title = alloc_slot(&mut next, group);
             let is_pad_key = |k: &str| k.contains(".pad_") || k.ends_with(".controller_swap");
             let is_kbm_key = |k: &str| k.contains(".key_");
@@ -250,6 +275,9 @@ fn build(kind: u32) -> Screen {
                     for c in main().filter(|c| detail_of(c.key, t.key)) {
                         push_choice_row(&mut next, c, &mut main_rows, &mut screen);
                     }
+                }
+                for slider in sliders {
+                    push_slider_row(&mut next, slider, &mut main_rows, &mut screen);
                 }
                 if !main_rows.is_empty() {
                     let title_slot = alloc_slot(&mut next, &group.to_uppercase());
@@ -284,6 +312,9 @@ fn build(kind: u32) -> Screen {
                 for t in list {
                     push_switch_row(&mut next, t, &mut rows, &mut screen);
                 }
+                for s in sliders {
+                    push_slider_row(&mut next, s, &mut rows, &mut screen);
+                }
                 screen.tabs.push(ScreenTab { cat_id: HASH_PREFIX | title, sections: vec![ScreenSection { title_slot, rows }] });
             }
         }
@@ -306,7 +337,7 @@ fn row_max(ix: usize) -> i32 {
     screen_lock()
         .as_ref()
         .and_then(|s| s.rows.get(ix))
-        .map_or(0, |r| r.values.len().saturating_sub(1).min(i32::MAX as usize) as i32)
+        .map_or(0, |r| r.value_count.saturating_sub(1).min(i32::MAX as usize) as i32)
 }
 
 /// Sets a row from the screen; rebuilds the texts and asks the screen to redraw.
@@ -317,7 +348,7 @@ fn row_set(ix: usize, to: i32) {
         let Some(r) = s.rows.get(ix) else { return };
         // A switch is set with 1 (on) / 0 (off): its value index is `on_index` or the other one.
         let to = if r.switch { if to != 0 { r.on_index as i32 } else { 1 - r.on_index as i32 } } else { to };
-        if !r.enabled || to < 0 || to as usize >= r.values.len() || to as usize == r.current {
+        if !r.enabled || to < 0 || to as usize >= r.value_count || to as usize == r.current {
             return;
         }
         (r.source.clone(), s.kind, to)
@@ -328,6 +359,9 @@ fn row_set(ix: usize, to: i32) {
         }
         Source::ModChoice(key) => {
             let _ = switches::set_choice(key, to as usize);
+        }
+        Source::ModSlider(key) => {
+            let _ = switches::set_slider_index(key, to as usize);
         }
     }
     let fresh = build(kind);
@@ -1280,7 +1314,7 @@ pub(crate) unsafe extern "system" fn hook_fill_rows(page_model: *mut c_void, cat
                     .iter()
                     .map(|&ix| {
                         let r = &s.rows[ix];
-                        (ix, r.switch, r.values.len(), r.enabled, r.label_slot, r.desc_slot)
+                        (ix, r.switch, r.value_count, r.enabled, r.label_slot, r.desc_slot)
                     })
                     .collect();
                 (sec.title_slot, rows)
@@ -1378,7 +1412,7 @@ mod tests {
             switches::register_choice(switches::Choice { group: "T", key, label: key, help: "", values: || vec!["a".into()], get: || 0, set: |_| {} });
         }
         let s = build(SCREEN_MODS);
-        let keys: Vec<&str> = s.tabs[0].sections[0].rows.iter().map(|&i| match s.rows[i].source { Source::Mod(k) | Source::ModChoice(k) => k }).collect();
+        let keys: Vec<&str> = s.tabs[0].sections[0].rows.iter().map(|&i| match s.rows[i].source { Source::Mod(k) | Source::ModChoice(k) | Source::ModSlider(k) => k }).collect();
         assert_eq!(keys, ["t.pick", "t.one", "t.panel", "t.panel.controls", "t.panel_two"]);
     }
 }

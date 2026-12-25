@@ -1,10 +1,12 @@
-18+ ONLY. VISF-VISE-Port 1.0.0, an unofficial fork of VISF v0.1.25-wip. For game version 1.0.2.1 with VODKA.
+18+ ONLY. VISF-VISE-Port 1.1.0, an unofficial fork of VISF v0.1.33-wip. For game version 1.0.2.1 with VODKA.
 VISE is recommended: without it the scene panel and the Pester pictures are not shown.
 
 1. Close the game.
 2. Remove the original VISF's bbc_mods.dll if you have it. Keep xinput1_4.dll if you use VISE.
-3. Copy visf.dll to mods\visf.dll, and this intimacy folder into mods, beside vodka.exe.
-   It has the animations (packs) and the pictures (pester, apps).
+3. Build visf.dll from this source on Windows (see README.md, Building) and copy it to mods\visf.dll.
+   The visf.dll next to this file is the older 1.0.0 build; do not use it for this update.
+   Copy this intimacy folder into mods, beside vodka.exe.
+   It has the 25 animation packs (packs) and the pictures (pester, apps).
 4. Copy mods.ini next to vodka.exe. VODKA does not come with this file; it is made for this mod,
    and without it VISF stays off. It turns on the options you see in the screenshots.
    If you already have a mods.ini, do not replace it: add these lines to it. If it already has

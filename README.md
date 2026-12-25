@@ -4,19 +4,35 @@
 
 > **18+ ONLY.** This mod contains explicit sexual content between fictional adults. Do not download it, use it or share it if you are under 18, or where such content is not allowed.
 
-# VISF-VISE-Port 1.0.0
+# VISF-VISE-Port 1.1.0
 
-An unofficial fork of **[VISF (VI Sex Framework)](https://github.com/fxceless/VISF)** by fxceless, based on version [`v0.1.25-wip`](https://github.com/fxceless/VISF/tree/v0.1.25-wip) (commit `0cc2b84e7786a29900968e08cdf11bfa5c71e434`). It makes VISF start and work next to VISE and Custom Radio, and adds some optional features.
+An unofficial fork of **[VISF (VI Sex Framework)](https://github.com/fxceless/VISF)** by fxceless, based on version [`v0.1.33-wip`](https://github.com/fxceless/VISF/tree/v0.1.33-wip) (commit `22cf346b156fc13e710edbd44a53eeb64b3e4e7d`, 2026-12-24). It makes VISF start and work next to VISE and Custom Radio, and adds some optional features.
 
 It is not made, checked or supported by the author of VISF. Please do not report problems with this fork there.
 
-The mod only accepts adult characters: a check on the game's own data runs before every interaction and scene, and it has no switch.
+The mod only accepts adult characters: a check on the game's own data runs before every interaction and scene, and it has no switch. In this update the check also covers every new way in from the original: Siren, the second guest of a group, and people who walk up to you.
 
 - What changed: [CHANGES.md](CHANGES.md)
 - Whose work this is: [CREDITS.md](CREDITS.md)
 - License: [GPL-3.0-or-later](LICENSE) for the code. The pictures and the animations have their own notes in [CREDITS.md](CREDITS.md).
 
-## What's new
+## What's new in 1.1.0
+
+This update moves the fork from VISF `v0.1.25-wip` to `v0.1.33-wip`. All the fork's options from 1.0.0 stay.
+
+From the original, now included:
+
+- **Siren for Lucia.** In free roam as Lucia, open the phone and choose **Siren** (the pink bee). **Dancers** books one of 10 women for a fee ($180 to $350); **Dates** invites a woman for free. In this fork Dates shows 49 women, not 50: the profile the game marks as a child's is left out here too.
+- **More than one guest.** Call someone through Fappages or Siren and invite another contact, for example on Pester. With two compatible guests near you, choose **Pair**, **Trio** or **Cancel** from **Spend Time** or **Quick Start** (F8 or LB + D-pad Up).
+- **54 more positions.** The collection now has 196 positions in 25 animation packs, including Foot Play, two-woman and trio packs.
+- **Vocal Intensity.** Soft, Normal or Wild under **Pause > VISF Settings**.
+- **Physics strength.** Breast and butt movement each have a slider from 0% to 200% in steps of 5%. The default is 100%. The old on/off value carries over: on is 100%, off is 0%.
+- **Ambient NPC Propositions** (off by default). Men can walk up to Lucia in clubs or on the street; women can walk up to Jason in clubs. The offer is checked like every other partner, before the walk and when the person arrives.
+- **Strangers finds the game folder** from the launch command, `LARP_GAME_DIR`, the launcher's `game-dir.txt` or `launcher-config.json`.
+- **Wall positions** use automatic alignment for Wall Seduction; Wall Pinned & Lifted and Wall Pressed From Behind limit added movement to 45%.
+- **Lucia's phone** no longer gets stuck after you close it.
+
+Added by this fork since 1.0.0:
 
 - Works together with VISE and Custom Radio, with its own "VISF Settings" page in the pause menu.
 - Hold aim on someone to choose an option from a list, with keyboard or controller.
@@ -27,19 +43,19 @@ The mod only accepts adult characters: a check on the game's own data runs befor
 - Fixed: clothes and hair come back after a scene, and the right stick moves the camera in Game Camera.
 - Adults only: a check that is always on.
 
-More detail is in [CHANGES.md](CHANGES.md). The options are on with the included `mods.ini`.
+More detail is in [CHANGES.md](CHANGES.md). The options of this fork are on with the included `mods.ini`.
 
 ## Features
 
-- Paired scenes for Jason and Lucia, together or with other adults: 142 positions in 15 animation packs, with smooth transitions and adjustable speed.
+- Paired scenes for Jason and Lucia, together or with other adults: 196 positions in 25 animation packs, with smooth transitions and adjustable speed. Two guests can join for Pair or Trio scenes.
 - Many places: beds, couches, chairs, tables, counters, walls and parked cars (front seat, back seat, hood, trunk and side).
-- Meet people: as Jason, flirt on the street and in clubs, and invite them home.
-- Phone apps: Pester (dating) and Fappages (escorts, or paying clients as Lucia), plus contacts and WhatUp! messages.
+- Meet people: as Jason, flirt on the street and in clubs, and invite them home. Ambient offers can bring people to you, if you turn them on.
+- Phone apps: Pester (dating), Fappages (escorts, or paying clients as Lucia), Siren (Lucia only: dancers and dates), plus contacts and WhatUp! messages.
 - Jack of Hearts job: work at the strip club as Lucia, with pole dances, tips and private dances.
 - Street and apartment work as Lucia, with paying clients.
 - Scene cameras: orbit, first person, close-up and the game camera.
 - Move, rotate and adjust the scene while it plays.
-- Body physics, facial expressions and voices.
+- Body physics with strength sliders, facial expressions and voices with a Vocal Intensity setting.
 - Outfits come back when the scene ends.
 - Keyboard and controller support, with vibration, DualSense haptics over USB, and keys you can change.
 
@@ -75,17 +91,19 @@ The first three pictures need `intimacy.focus_prompts` and `intimacy.focus_direc
 | [VODKA](https://github.com/skuza-oss/vodka) | Needed. |
 | [VISE](https://github.com/letilav0/VISE) | Recommended. Without it the scene panel and the Pester pictures are not shown and the phone apps use VISF's own tiles. |
 
-**What was tested.** One person played this fork on one Windows PC: VODKA 0.9.0, VISE 0.9.5 and Custom Radio 1.9.2, with other mods loaded. The exact DLL in `release` had a short test in the game: the settings page, the options on a focused person, one scene and the Pester pictures. The longer test, with keyboard and with a controller, was done with the build before it. That build has the same code, except that 1.0.0 empties the data of one refused Pester profile, corrects two texts (the name in the log and one help line) and has no file paths inside. The automatic tests pass.
+**What was tested.** One person played version 1.0.0 of this fork on one Windows PC: VODKA 0.9.0, VISE 0.9.5 and Custom Radio 1.9.2, with other mods loaded. The exact DLL in `release` had a short test in the game: the settings page, the options on a focused person, one scene and the Pester pictures. The longer test, with keyboard and with a controller, was done with the build before it. The automatic tests pass.
 
-**What was not tested.** LARP, Linux, other versions of the game, VODKA, VISE or Custom Radio, and playing without VISE. Other mods may conflict.
+**What was tested for 1.1.0.** The code of this update was type-checked for Windows (`x86_64-pc-windows-msvc`) with Rust 1.100.1: the library, the payload and the test code build without errors. It has **not** been played in the game. The `release\visf.dll` is still the 1.0.0 build; build it again on Windows from this source before you use the update.
+
+**What was not tested.** LARP, Linux, other versions of the game, VODKA, VISE or Custom Radio versions other than those above, and playing without VISE. Other mods may conflict.
 
 ## Installation
 
 Close the game first. `VODKA` below is the folder with `vodka.exe`.
 
 1. **Remove the original VISF DLL** (`bbc_mods.dll`), if you have it. Only one VISF can run. Do not delete `xinput1_4.dll` if you use VISE: VISE has a file with that name.
-2. Copy `release\visf.dll` to `VODKA\mods\visf.dll`.
-3. Copy `release\intimacy` into `VODKA\mods`, so that you have `VODKA\mods\intimacy\packs`, `VODKA\mods\intimacy\pester` and `VODKA\mods\intimacy\apps`. The animations are in `packs`; without them no scene can start.
+2. Build `visf.dll` from this source on Windows (see [Building](#building)) and copy it to `VODKA\mods\visf.dll`. The `release\visf.dll` in this repository is the older 1.0.0 build; do not use it for this update.
+3. Copy `release\intimacy` into `VODKA\mods`, so that you have `VODKA\mods\intimacy\packs`, `VODKA\mods\intimacy\pester` and `VODKA\mods\intimacy\apps`. The animations are in `packs`; without them no scene can start. This update adds 10 packs: `foot_balance`, `foot_edge`, `foot_furniture`, `foot_pleasure`, `foot_tandem`, `foot_worship`, `pair_ff`, `threesome_fff`, `threesome_mff` and `threesome_mmf`. The copy replaces the whole `intimacy` folder, so all 25 packs stay together.
 4. Copy `release\mods.ini` next to `vodka.exe`. VODKA does not come with this file; it is made for this mod, and without it VISF stays off. **If you already have a `mods.ini`, do not replace it:** add these lines to it. If it already has some of them, change those, because only the first line of each key counts.
 
    This file turns on the options you see in the screenshots. To turn one off, put `0`, or change it in the game. The values without the file are in [Settings](#settings-modsini).
@@ -134,14 +152,24 @@ From the original:
 |---|---|---|---|---|
 | `intimacy.enabled` | 0 | | `intimacy.auto_undress` | 1 |
 | `intimacy.strangers` | 0 | | `intimacy.erect_pose` | 1 |
-| `intimacy.free_scene_movement` | 0 | | `intimacy.breast_physics` | 1 |
-| `intimacy.flirt` | 1 | | `intimacy.butt_physics` | 1 |
-| `intimacy.escort_dance` | 1 | | `intimacy.auto_size_align` | 1 |
-| `intimacy.escort_solicit` | 1 | | `intimacy.scene_camera` | 1 |
-| `intimacy.strip_club_job` | 1 | | `intimacy.scene_toasts` | 1 |
-| `intimacy.mandy_sink` | 1 | | `intimacy.ds_triggers` | 1 |
-| `intimacy.mandy_bootycall` | 1 | | `intimacy.partner_prompts` | 1 |
-| `intimacy.safehouse_interactions` | 1 | | | |
+| `intimacy.free_scene_movement` | 0 | | `intimacy.auto_size_align` | 1 |
+| `intimacy.flirt` | 1 | | `intimacy.scene_camera` | 1 |
+| `intimacy.escort_dance` | 1 | | `intimacy.scene_toasts` | 1 |
+| `intimacy.escort_solicit` | 1 | | `intimacy.ds_triggers` | 1 |
+| `intimacy.strip_club_job` | 1 | | `intimacy.partner_prompts` | 1 |
+| `intimacy.mandy_sink` | 1 | | `intimacy.ambient_propositions` | 0 |
+| `intimacy.mandy_bootycall` | 1 | | `intimacy.safehouse_interactions` | 1 |
+| `intimacy.lucia_fappages_mode` | 0 | | | |
+
+Three more settings are not on/off:
+
+| Key | Values | Default |
+|---|---|---|
+| `intimacy.breast_physics` | 0 to 200, steps of 5 (percent) | 100 |
+| `intimacy.butt_physics` | 0 to 200, steps of 5 (percent) | 100 |
+| `intimacy.vocal_intensity` | `Soft`, `Normal` or `Wild` | Normal |
+
+`intimacy.breast_physics` and `intimacy.butt_physics` take numbers now. The old values still work: `1`, `on` or `true` means 100 and `0`, `off` or `false` means 0.
 
 `intimacy.strangers` saves a portrait taken from the game window. It stays on your PC, in the `strangers` folder.
 
@@ -168,6 +196,7 @@ Defaults. All can be changed in VISF Settings or in `intimacy-keys.ini`. With th
 |---|---|---|
 | Accept Mandy after her mission | the dialog, or F7 | the dialog |
 | Quick start with someone near | F8 | LB + D-pad up |
+| Choose Pair, Trio or Cancel with two guests | F8, then choose in the dialog | LB + D-pad up, then choose |
 
 | With `focus_prompts` and `focus_direct` (fork) | Keyboard | Controller |
 |---|---|---|
@@ -181,21 +210,23 @@ After the seat, each option shows its own button. The buttons use Xbox names.
 
 ## Known limits
 
-- The original's own limits remain: it is a work in progress, bodies can clip, and only one companion follows at a time.
+- The original's own limits remain: it is a work in progress, bodies can clip, and at most two guests can follow at the same time.
 - With keyboard and mouse, the mouse does not turn the camera while the scene uses Game Camera. Change camera with F6.
 - The panel shows PlayStation and Xbox names together, because the mod does not know which controller you have.
 - If a row of the panel or a menu cannot be drawn, the mod falls back to the simpler prompts and writes the reason in the log.
-- One Pester profile of the original is deliberately empty and is never shown, so there are 49 women, not 50.
+- One Pester profile of the original is deliberately empty and is never shown, so Pester has 49 women, not 50. Siren Dates leaves the same profile out, so it also has 49 women.
+- Pair and Trio scenes need two compatible guests near you, on foot. Beds work too; on foot, use clear, level ground.
+- Ambient offers are off by default, skip mission and script-owned people, and stay inactive if the game state cannot be checked.
 
 ## The animations and pictures
 
-`release\intimacy\packs` has the 15 animation packs of VISF `v0.1.25-wip` (142 positions), unchanged. They are not ours, and we found no explicit license for them; see [CREDITS.md](CREDITS.md).
+`release\intimacy\packs` has the 25 animation packs of VISF `v0.1.33-wip` (196 positions), unchanged: 15 from `v0.1.25-wip` and 10 new ones. They are not ours, and we found no explicit license for them; see [CREDITS.md](CREDITS.md).
 
-`release\intimacy` also has 49 Pester portraits and 2 app icons, one portrait for each profile. The mod works without them: Pester then shows the game's own pictures. They come from [QQxiaoming/VISF-port-vise](https://github.com/QQxiaoming/VISF-port-vise); see [CREDITS.md](CREDITS.md).
+`release\intimacy` also has 49 Pester portraits and 2 app icons, one portrait for each profile that is shown. The mod works without them: Pester then shows the game's own pictures. They come from [QQxiaoming/VISF-port-vise](https://github.com/QQxiaoming/VISF-port-vise); see [CREDITS.md](CREDITS.md).
 
 ## Building
 
-You need Windows, Rust 1.88 or later (made with 1.100.1, `x86_64-pc-windows-msvc`) and the Visual Studio 2022 C++ build tools. In PowerShell, from this folder:
+You need Windows, Rust 1.100.1 (`x86_64-pc-windows-msvc`) and the Visual Studio 2022 C++ build tools. Rust 1.88 does not work: the code of the original now uses `try_update` on atomics, which older versions do not have as a stable feature. In PowerShell, from this folder:
 
 ```powershell
 $env:CARGO_TARGET_DIR = "$env:TEMP\visf-target"

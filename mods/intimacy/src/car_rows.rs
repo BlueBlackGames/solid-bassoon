@@ -448,7 +448,7 @@ mod tests {
         }
     }
     fn answered() -> Option<(KitchenChoice, Option<FurnitureKind>)> {
-        let (c, mission) = crate::native_ui::take_choice()?;
+        let (c, mission, _) = crate::native_ui::take_choice()?;
         assert!(!mission);
         assert_eq!(crate::native_ui::take_partner(), Some(sim::ped(1)));
         Some((c, crate::furniture::take_pending_scene().map(|p| p.kind)))

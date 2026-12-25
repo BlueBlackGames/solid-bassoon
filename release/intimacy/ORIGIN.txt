@@ -7,7 +7,8 @@ No explicit license found for the pictures themselves. Shared publicly by the mo
 They will be removed at the author's request.
 Changed here: only the date text inside each PNG was removed. The pixels are the same.
 
-packs\ (15 packs: 15 pack.json and 142 .panim)
-From: https://github.com/fxceless/VISF, version v0.1.25-wip, folder mods\intimacy\packs of its zip
+packs\ (25 packs: 25 pack.json and 196 .panim)
+From: https://github.com/fxceless/VISF, version v0.1.33-wip (commit 22cf346b156fc13e710edbd44a53eeb64b3e4e7d), folder packs of its repository
+Version 1.0.0 of this fork had the 15 packs of v0.1.25-wip.
 The original animators are not credited in the files. No explicit license found.
 They will be removed at the author's request. Not changed here.

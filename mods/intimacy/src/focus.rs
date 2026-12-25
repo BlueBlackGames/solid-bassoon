@@ -1326,7 +1326,7 @@ mod tests {
     }
     /// The answer the usual code finds, and for whom.
     fn answered() -> Option<(KitchenChoice, usize)> {
-        let (c, mission) = crate::native_ui::take_choice()?;
+        let (c, mission, _) = crate::native_ui::take_choice()?;
         assert!(!mission);
         Some((c, crate::native_ui::take_partner().unwrap()))
     }

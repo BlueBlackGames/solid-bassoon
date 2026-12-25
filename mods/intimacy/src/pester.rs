@@ -1445,10 +1445,14 @@ pub fn active_profiles() -> std::sync::Arc<[PesterProfile]> {
 
 pub fn standard_profiles() -> std::sync::Arc<[PesterProfile]> {
     use std::sync::{Arc, OnceLock};
-    static MEN: OnceLock<Arc<[PesterProfile]>> = OnceLock::new();
+    static LUCIA_DATES: OnceLock<Arc<[PesterProfile]>> = OnceLock::new();
     static WOMEN: OnceLock<Arc<[PesterProfile]>> = OnceLock::new();
     if is_lucia_mode() {
-        MEN.get_or_init(|| Arc::from(PESTER_MALE_PROFILES)).clone()
+        // Keep the existing men's chat indices stable. New rows use the same
+        // female profiles, portraits and native WhatUp! flow as the first roster.
+        LUCIA_DATES.get_or_init(|| {
+            PESTER_MALE_PROFILES.iter().chain(PESTER_PROFILES.iter()).copied().collect()
+        }).clone()
     } else {
         WOMEN.get_or_init(|| Arc::from(PESTER_PROFILES)).clone()
     }
@@ -1459,7 +1463,7 @@ pub fn active_profile_to_companion_spec(idx: usize) -> CompanionSpec {
     let list = standard_profiles();
     let i = idx.min(list.len() - 1);
     let mut spec = list[i].to_companion_spec(i);
-    if lucia {
+    if lucia && i < MALE_PROFILE_COUNT {
         spec.male_nude_profile = Some(PESTER_MALE_NUDE_PROFILES[i]);
     }
     spec
@@ -1516,8 +1520,6 @@ const EV_DISLIKE_CI: u32 = 0xE23D_65CC; // CI_JOAAT("DISLIKE")
 const EV_DISLIKE_CS: u32 = 0xBC28_44A5; // CS_JOAAT("DISLIKE")
 const EV_EXIT_CI: u32 = 0x728E_4B44;
 const EV_EXIT_CS: u32 = 0xBF6F_79CF;
-const EV_TEMP_EXIT_CI: u32 = 0xDE4D_21CB;
-const EV_TEMP_EXIT_CS: u32 = 0x15CA_731E;
 
 const TRANS_TO_APP_DATING: u32 = 0xC1B3_C5BE; // CI_JOAAT("to_app_dating")
 const TRANS_TO_DATING_APP_MATCH: u32 = 0x2540_5B31; // CI_JOAAT("to_dating_app_match")
@@ -2103,7 +2105,7 @@ fn sync_roster_for_protagonist(is_lucia: bool) {
     LUCIA_MODE.store(is_lucia, Ordering::Release);
     STRANGERS_MODE.store(false, Ordering::Release);
     ACTIVE_PROFILE_IDX.store(0, Ordering::Release);
-    register_profile_labels(if is_lucia { &PESTER_MALE_PROFILES[..] } else { &PESTER_PROFILES[..] });
+    register_profile_labels(&standard_profiles());
     load_profile_into_card(0);
 }
 
@@ -2126,7 +2128,7 @@ pub fn register_labels() {
     sync_roster_for_protagonist(is_lucia_mode());
 }
 
-fn close_pester_state() {
+pub(super) fn close_pester_state() {
     REMOVE_ARMED_MS.store(0, Ordering::Release);
     let was_open = VIEW_STATE.swap(PesterView::Closed as u8, Ordering::AcqRel) != PesterView::Closed as u8;
     PENDING_CARD_NOTIFY.store(false, Ordering::Release);
@@ -2460,7 +2462,7 @@ fn refresh_card_photo() {
 
 #[inline]
 fn is_exit_event_hash(h: u32) -> bool {
-    matches!(h, EV_EXIT_CI | EV_EXIT_CS | EV_TEMP_EXIT_CI | EV_TEMP_EXIT_CS)
+    matches!(h, EV_EXIT_CI | EV_EXIT_CS)
 }
 
 #[inline]
@@ -2714,7 +2716,7 @@ pub fn tick() {
             sync_roster_for_protagonist(want_lucia);
             tracing::info!(
                 "intimacy/pester: switched active roster -> {} ({} profiles)",
-                if want_lucia { "Lucia (Men)" } else { "Jason (Women)" },
+                if want_lucia { "Lucia (Men and Women)" } else { "Jason (Women)" },
                 active_profiles().len(),
             );
         }
