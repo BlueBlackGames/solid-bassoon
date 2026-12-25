@@ -280,6 +280,22 @@ unsafe extern "win64" fn hook_pad_update(pad: usize, arg2: usize) {
     }
 }
 
+/// The game's pad object with its right stick there, as the game writes it, after one update.
+#[cfg(test)]
+pub fn sim_pad(x: f32, y: f32) {
+    static AT: AtomicUsize = AtomicUsize::new(0);
+    if AT.load(Ordering::Relaxed) == 0 {
+        AT.store(crate::sim::mem(0x1000), Ordering::Relaxed);
+    }
+    let pad = AT.load(Ordering::Relaxed);
+    unsafe {
+        crate::sim::put(pad + PAD_CONNECTED_OFF, 1u8);
+        crate::sim::put(pad + PAD_RIGHT_STICK_X_OFF, x);
+        crate::sim::put(pad + PAD_RIGHT_STICK_Y_OFF, y);
+        hook_pad_update(pad, 0);
+    }
+}
+
 unsafe extern "win64" fn hook_pad_apply_slot(pad: usize, list: usize) -> u8 {
     if !IN_SYNTHETIC_APPLY.with(Cell::get) {
         if is_valid_ptr(pad) && PS_PAD.load(Ordering::Acquire) == 0 {

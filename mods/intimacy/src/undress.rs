@@ -79,6 +79,9 @@ static PRELOAD_LOOK: Mutex<Option<(u32, [u8; 12])>> = Mutex::new(None);
 /// Completed result `(model_idx, resolved_look12, has_loaded)` written by `hook_every_frame_stream`
 /// right after `RVA_LOAD_LOOK(..., 0x22)` finishes synchronously on the main thread.
 static PRELOAD_LOOK_DONE: Mutex<Option<(u32, [u8; 12], bool)>> = Mutex::new(None);
+/// Fork: a look whose pieces somebody is waiting for. Apart from `PRELOAD_LOOK`, which has other readers.
+static DRESS_LOOK: Mutex<Option<(u32, [u8; 12])>> = Mutex::new(None);
+static DRESS_LOOK_PENDING: AtomicBool = AtomicBool::new(false);
 static LAST_STEP_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_KEEP_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_LOCK_KEEP_MS: AtomicU64 = AtomicU64::new(0);
@@ -426,7 +429,7 @@ static PED_MALE_NUDE_PROFILES: Mutex<Vec<(usize, MaleNudeProfile)>> = Mutex::new
 
 /// Registers an explicit skin-tone-matched `FemaleNudeProfile` for a spawned companion ped.
 pub fn register_ped_nude_profile(ped: usize, profile: FemaleNudeProfile) {
-    if ped == 0 {
+    if ped == 0 || !crate::adult::ped_model_ok(ped, "body details") {
         return;
     }
     if let Ok(mut list) = PED_NUDE_PROFILES.lock() {
@@ -443,7 +446,7 @@ pub fn register_ped_nude_profile(ped: usize, profile: FemaleNudeProfile) {
 
 /// Registers an explicit skin-tone-matched `MaleNudeProfile` for a spawned male companion ped.
 pub fn register_ped_male_nude_profile(ped: usize, profile: MaleNudeProfile) {
-    if ped == 0 {
+    if ped == 0 || !crate::adult::ped_model_ok(ped, "body details") {
         return;
     }
     if let Ok(mut list) = PED_MALE_NUDE_PROFILES.lock() {
@@ -469,6 +472,15 @@ pub fn clear_ped_nude_profile(ped: usize) {
     if let Ok(mut list) = PED_MALE_NUDE_PROFILES.lock() {
         list.retain(|(p, _)| *p != ped);
     }
+}
+
+#[cfg(test)]
+pub(crate) fn queued_for(ped: usize) -> (usize, bool, bool) {
+    let st = STATE.lock().unwrap();
+    let undress = st.atomic_batches.iter().filter(|b| b.ped == ped && batch_undresses(b.label)).count();
+    let details = PED_NUDE_PROFILES.lock().unwrap().iter().any(|p| p.0 == ped)
+        || PED_MALE_NUDE_PROFILES.lock().unwrap().iter().any(|p| p.0 == ped);
+    (undress, st.targets.iter().any(|t| t.ped == ped) || is_outfit_locked_ped(ped), details)
 }
 
 fn detect_swapped_female_profile(worn: &[Piece]) -> Option<FemaleNudeProfile> {
@@ -577,6 +589,14 @@ struct ActiveTarget {
     male_profile: MaleNudeProfile,
     level: StripLevel,
     nude_retries: u8,
+}
+
+/// Fork: the adults-only check said no.
+const ERR_NOT_ADULT: u8 = 9;
+
+/// Fork: batches that undress; the ones that put clothes back are never held up.
+fn batch_undresses(label: &str) -> bool {
+    !matches!(label, "restore" | "pov_restore_upper")
 }
 
 #[derive(Clone, Debug)]
@@ -775,7 +795,275 @@ struct ToastMsg {
     duration: f32,
 }
 
+// ---- Fork: putting everything back ----
+//
+// Upstream saves only the clothes it takes off and never looks at the result. A request rebuilds the whole
+// ped from the pieces the game knows at that moment: pieces of a street ped's look can be unloaded while the
+// scene lasts, and then the ones asked for and the ones she still wears (hair) are left out without an error.
+// So everything worn is written down first, its pieces are loaded again before she is dressed, and what she
+// wears afterwards is compared and asked for again. A request is never sent while something she still wears
+// (head, hair) is unloaded: better undressed than without a head. Whoever cannot be dressed goes home.
+
+/// Longest wait for unloaded pieces before she is dressed with what there is.
+const DRESS_LOAD_MAX_MS: u64 = 8_000;
+/// From the request until what she wears can be compared.
+const DRESS_CHECK_MS: u64 = 900;
+const DRESS_MAX_TRIES: u8 = 4;
+const DRESS_LOOK_EVERY_MS: u64 = 100;
+const DRESS_MAX_LOOKS: u32 = 128;
+const DRESS_KEEP_EVERY_MS: u64 = 1_000;
+
+/// Goes through the looks of a model until the wanted pieces are there.
+#[derive(Clone, Copy, Debug, Default)]
+struct LookHunt {
+    idx: u32,
+    first: u32,
+    next_ms: u64,
+    done: bool,
+}
+
+impl LookHunt {
+    fn step(&mut self, model: u32, now_ms: u64) {
+        if self.done || now_ms < self.next_ms || DRESS_LOOK_PENDING.load(Ordering::Acquire) {
+            return;
+        }
+        self.next_ms = now_ms + DRESS_LOOK_EVERY_MS;
+        let look = (self.idx < DRESS_MAX_LOOKS).then(|| crate::rva::default_model_look(model, self.idx)).flatten();
+        let Some(look) = look else {
+            self.done = true;
+            return;
+        };
+        let id = u32::from_le_bytes([look[0], look[1], look[2], look[3]]);
+        if self.idx == 0 {
+            self.first = id;
+        } else if id == self.first {
+            self.done = true;
+            return;
+        }
+        self.idx += 1;
+        if let Ok(mut slot) = DRESS_LOOK.lock() {
+            *slot = Some((model, look));
+            DRESS_LOOK_PENDING.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Everything somebody wore before the first piece was taken off.
+#[derive(Clone, Debug)]
+struct Worn {
+    ped: usize,
+    handle: u32,
+    model: u32,
+    pieces: Vec<Piece>,
+    hunt: LookHunt,
+    next_ms: u64,
+    said_unloaded: bool,
+}
+
+/// Somebody being dressed again. Her "restore" batches wait in `atomic_batches` until `ready`.
+#[derive(Clone, Debug)]
+struct Redress {
+    worn: Worn,
+    /// Taken off by the mod: goes back whatever is in its place.
+    must: Vec<Piece>,
+    /// Put on by the mod.
+    drop: Vec<Piece>,
+    ready: bool,
+    sent: bool,
+    check_ms: u64,
+    give_up_loading_ms: u64,
+    tries: u8,
+}
+
+fn restore_step(p: &Piece) -> (u32, u32, bool) {
+    (p.item, wear_variant(p.variant), true)
+}
+
+fn piece_list(list: &[Piece]) -> String {
+    list.iter().map(|p| format!("{:#x}:{:#x}(var={:#x})", p.slot, p.item, p.variant)).collect::<Vec<_>>().join(", ")
+}
+
+/// `(to put on, to take off)` so that `now` has all of `job` again. A piece the mod never touched is not put
+/// back where something new is worn: the player may have changed it himself.
+fn redress_diff(job: &Redress, now: &[Piece]) -> (Vec<Piece>, Vec<Piece>) {
+    let all = &job.worn.pieces;
+    let has = |p: &Piece| now.iter().any(|w| w.item == p.item);
+    let replaced = |p: &Piece| now.iter().any(|w| w.slot == p.slot && !all.iter().any(|a| a.item == w.item));
+    let missing = all
+        .iter()
+        .filter(|p| !has(p) && (job.must.iter().any(|m| m.item == p.item) || !replaced(p)))
+        .copied()
+        .collect();
+    let extra = job.drop.iter().filter(|p| has(p) && !all.iter().any(|a| a.item == p.item)).copied().collect();
+    (missing, extra)
+}
+
+/// What a request made now would take off `ped` without being asked to.
+fn would_lose_worn(ped: usize) -> Vec<Piece> {
+    let mut v = worn_pieces(ped);
+    v.retain(|p| !item_def_exists(p.item));
+    v
+}
+
+/// Whether she cannot be seen without `p`: only shoes and accessories may be missing.
+fn is_vital(p: &Piece) -> bool {
+    BOTTOMS_ONLY_SLOTS.contains(&p.slot)
+        || (TOP_SLOTS.contains(&p.slot) && p.slot != SLOT_NECKLACES)
+        || !(TOP_SLOTS.contains(&p.slot) || FULL_EXTRA_SLOTS.contains(&p.slot))
+}
+
+/// Starts dressing `ped` again after her first "restore" batch was queued.
+fn begin_redress(st: &mut DressState, ped: usize, must: Vec<Piece>, drop: Vec<Piece>) {
+    let Some(pos) = st.worn_before.iter().position(|w| w.ped == ped) else { return };
+    let mut worn = st.worn_before.remove(pos);
+    // A piece added by the game's own scripts and taken off in mid-scene is not in the first list.
+    for p in &must {
+        if !worn.pieces.iter().any(|w| w.item == p.item) {
+            worn.pieces.push(*p);
+        }
+    }
+    worn.hunt = LookHunt::default();
+    st.redress.push(Redress { worn, must, drop, ready: false, sent: false, check_ms: 0, give_up_loading_ms: 0, tries: 0 });
+}
+
+/// Keeps the pieces of whoever is undressed loaded, and follows whoever is being dressed until she wears
+/// all of it. Returns whoever could not be dressed. Script thread, under the natives lock.
+fn pump_redress(st: &mut DressState, now_ms: u64) -> Vec<usize> {
+    let mut failed = Vec::new();
+    for w in &mut st.worn_before {
+        if now_ms < w.next_ms || w.hunt.done || !is_ped_live(w.ped) {
+            continue;
+        }
+        let gone: Vec<Piece> = w.pieces.iter().filter(|p| !item_def_exists(p.item)).copied().collect();
+        if gone.is_empty() {
+            w.next_ms = now_ms + DRESS_KEEP_EVERY_MS;
+            continue;
+        }
+        if !w.said_unloaded {
+            w.said_unloaded = true;
+            tracing::info!(
+                "intimacy/dress: the game unloaded {} of the {} pieces of ped={:#x} during the scene [{}]: loading them again",
+                gone.len(),
+                w.pieces.len(),
+                w.ped,
+                piece_list(&gone)
+            );
+        }
+        w.hunt.step(w.model, now_ms);
+    }
+    let mut i = 0;
+    while i < st.redress.len() {
+        let queued = {
+            let ped = st.redress[i].worn.ped;
+            st.atomic_batches.iter().any(|b| b.ped == ped && b.label == "restore")
+        };
+        let job = &mut st.redress[i];
+        let ped = job.worn.ped;
+        if !is_ped_live(ped) || crate::rva::entity_handle(ped) != Some(job.worn.handle) {
+            tracing::info!("intimacy/dress: ped={ped:#x} is gone, nothing to dress");
+            st.redress.remove(i);
+            st.atomic_batches.retain(|b| b.ped != ped);
+            continue;
+        }
+        i += 1;
+        if queued {
+            if job.ready {
+                continue;
+            }
+            if job.give_up_loading_ms == 0 {
+                job.give_up_loading_ms = now_ms + DRESS_LOAD_MAX_MS;
+            }
+            let gone: Vec<Piece> = job.worn.pieces.iter().filter(|p| !item_def_exists(p.item)).copied().collect();
+            // Everything is there and still something was left out twice: load all her looks once more.
+            let load_all = job.tries >= 2;
+            if gone.is_empty() && !load_all {
+                job.ready = true;
+            } else if job.worn.hunt.done || now_ms >= job.give_up_loading_ms {
+                let lose = would_lose_worn(ped);
+                if !lose.is_empty() {
+                    tracing::warn!(
+                        "intimacy/dress: ped={ped:#x} is left as she is: dressing her now would take off [{}]",
+                        piece_list(&lose)
+                    );
+                    failed.push(ped);
+                    i -= 1;
+                    st.redress.remove(i);
+                    st.atomic_batches.retain(|b| b.ped != ped);
+                    continue;
+                }
+                job.ready = true;
+                if gone.is_empty() {
+                    continue;
+                }
+                tracing::warn!("intimacy/dress: ped={ped:#x}: {} piece(s) could not be loaded [{}]", gone.len(), piece_list(&gone));
+            } else {
+                job.worn.hunt.step(job.worn.model, now_ms);
+            }
+            continue;
+        }
+        if !job.sent {
+            job.sent = true;
+            job.check_ms = now_ms + DRESS_CHECK_MS;
+        }
+        if now_ms < job.check_ms {
+            continue;
+        }
+        let now = worn_pieces(ped);
+        let (missing, extra) = redress_diff(job, &now);
+        let (n, total) = (job.worn.pieces.len(), now.len());
+        if missing.is_empty() && extra.is_empty() {
+            tracing::info!("intimacy/dress: ped={ped:#x} wears everything again ({total} pieces, {n} before, retries={})", job.tries);
+            i -= 1;
+            st.redress.remove(i);
+            continue;
+        }
+        if job.tries >= DRESS_MAX_TRIES {
+            tracing::warn!(
+                "intimacy/dress: gave up on ped={ped:#x} after {} retries: missing [{}] left over [{}]",
+                job.tries,
+                piece_list(&missing),
+                piece_list(&extra)
+            );
+            if missing.iter().any(is_vital) {
+                failed.push(ped);
+            }
+            i -= 1;
+            st.redress.remove(i);
+            continue;
+        }
+        job.tries += 1;
+        let loaded: Vec<bool> = missing.iter().map(|p| item_def_exists(p.item)).collect();
+        tracing::info!(
+            "intimacy/dress: retry {} on ped={ped:#x} ({total} pieces, {n} before): missing [{}] loaded={loaded:?} left over [{}]",
+            job.tries,
+            piece_list(&missing),
+            piece_list(&extra)
+        );
+        job.ready = false;
+        job.sent = false;
+        job.give_up_loading_ms = 0;
+        job.worn.hunt = LookHunt::default();
+        let mut steps: Vec<(u32, u32, bool)> = extra.iter().map(|p| (p.item, p.variant, false)).collect();
+        steps.extend(missing.iter().map(restore_step));
+        st.atomic_batches.push_back(AtomicClothBatch { ped, steps, retries: 0, label: "restore" });
+    }
+    failed
+}
+
+/// Sends home a companion who could not be dressed. The game removes her once out of sight, as anybody else
+/// from the street. Outside the state lock: the companion code has its own.
+fn send_home_undressed(ped: usize) {
+    if is_jason_ped(ped) || is_lucia_ped(ped) || crate::bootycall::following_companion_name(ped).is_none() {
+        return;
+    }
+    tracing::warn!("intimacy/dress: ped={ped:#x} could not be dressed: she goes home");
+    request_toast("INTIMACY", "Her clothes did not come back. She is going home.", 4.5);
+    crate::bootycall::send_companion_home();
+}
+
 struct DressState {
+    worn_before: Vec<Worn>,
+    redress: Vec<Redress>,
     atomic_batches: VecDeque<AtomicClothBatch>,
     saved: Vec<(usize, Vec<Piece>)>,
     added_nude: Vec<(usize, Vec<Piece>)>,
@@ -811,6 +1099,8 @@ const POV_UPPER_HIDE_SLOTS: &[u32] = &[
 ];
 
 static STATE: Mutex<DressState> = Mutex::new(DressState {
+    worn_before: Vec::new(),
+    redress: Vec::new(),
     atomic_batches: VecDeque::new(),
     saved: Vec::new(),
     added_nude: Vec::new(),
@@ -869,12 +1159,16 @@ pub fn is_outfit_in_use(ped: usize) -> bool {
         st.saved.iter().any(|(p, _)| *p == ped)
             || st.added_nude.iter().any(|(p, _)| *p == ped)
             || st.targets.iter().any(|t| t.ped == ped)
+            || st.redress.iter().any(|j| j.worn.ped == ped)
     })
 }
 
 /// Called under the natives lock immediately after validating the companion handle.
 /// The contact job owns retries so each attempt can revalidate the entity.
 pub unsafe fn apply_contact_outfit_locked(ped: usize, off: &[Piece], on: &[Piece]) -> Result<(), u8> {
+    if !crate::adult::ok(ped, "contact outfit") {
+        return Err(ERR_NOT_ADULT);
+    }
     let mut steps: Vec<(u32, u32, bool)> = off.iter().map(|p| (p.item, p.variant, false)).collect();
     steps.extend(on.iter().map(|p| (p.item, wear_variant(p.variant), true)));
     unsafe { put_pieces_atomic_locked(ped, &steps) }
@@ -1021,7 +1315,7 @@ fn required_male_pieces(profile: MaleNudeProfile, cur_worn: &[Piece], level: Str
 /// and adding skin-tone-matched nipples/areolas + `fr1` female genitals (for female NPCs) or
 /// skin-tone-matched `mr1` male genitals (for non-Jason male NPCs) with `BASE_VARIANT`.
 pub fn request_strip(ped: usize, level: StripLevel, is_female: bool) {
-    if level == StripLevel::None || !is_ped_live(ped) {
+    if level == StripLevel::None || !is_ped_live(ped) || !crate::adult::ok(ped, "undress") {
         return;
     }
     let is_local_stage_shift =
@@ -1100,6 +1394,29 @@ pub fn request_strip(ped: usize, level: StripLevel, is_female: bool) {
     let Ok(mut st) = STATE.lock() else { return };
     let st = &mut *st;
     st.atomic_batches.retain(|b| b.ped != ped || b.label == "pov_restore_upper");
+    if let Some(handle) = crate::rva::entity_handle(ped) {
+        st.worn_before.retain(|w| w.ped != ped || w.handle == handle);
+        // Undressed again before she was dressed: what she wore before still counts.
+        if let Some(pos) = st.redress.iter().position(|j| j.worn.ped == ped) {
+            let job = st.redress.remove(pos);
+            if job.worn.handle == handle {
+                st.worn_before.push(Worn { hunt: LookHunt::default(), next_ms: 0, ..job.worn });
+                st.saved.push((ped, job.must));
+                st.added_nude.push((ped, job.drop));
+            }
+        }
+        if !pieces.is_empty() && !st.worn_before.iter().any(|w| w.ped == ped) {
+            st.worn_before.push(Worn {
+                ped,
+                handle,
+                model: ped_model_number(ped).unwrap_or(u32::MAX),
+                pieces: pieces.clone(),
+                hunt: LookHunt::default(),
+                next_ms: 0,
+                said_unloaded: false,
+            });
+        }
+    }
     if let Some(t) = st.targets.iter_mut().find(|t| t.ped == ped) {
         t.level = level;
         t.is_female = is_female;
@@ -1444,6 +1761,14 @@ pub fn request_open_modal(title: u32, body: u32, accept: u32, option: u32, back:
     HAS_WORK.store(true, Ordering::Release);
 }
 
+#[cfg(test)]
+pub(crate) fn last_queued_modal() -> Option<(u32, u32)> {
+    STATE.lock().unwrap().modal_cmds.iter().rev().find_map(|c| match c {
+        ModalCmd::Open { title, body, .. } => Some((*title, *body)),
+        _ => None,
+    })
+}
+
 /// Queues dismissing a live the Xbox title native Modal Dialog (Channel 7) on the script thread.
 pub fn request_dismiss_modal(handle: u32) {
     if handle == 0 {
@@ -1563,33 +1888,35 @@ pub fn sync_pov_hide_upper(ped: usize, hide: bool) {
 pub fn request_restore_ped(ped: usize) {
     clear_outfit_locked_ped(ped);
     let Ok(mut st) = STATE.lock() else { return };
-    st.atomic_batches.retain(|b| b.ped != ped);
+    let st = &mut *st;
+    // Asked for twice: the first one is still at work.
+    let under_way = st.redress.iter().any(|j| j.worn.ped == ped);
+    st.atomic_batches.retain(|b| b.ped != ped || (under_way && b.label == "restore"));
     st.targets.retain(|t| t.ped != ped);
     let mut steps: Vec<(u32, u32, bool)> = Vec::new();
+    let (mut must, mut drop) = (Vec::new(), Vec::new());
     if let Some((hp, pieces)) = st.pov_hidden_upper.take() {
         if hp == ped {
-            for p in pieces {
-                let var = if p.variant == 0 { BASE_VARIANT } else { p.variant };
-                steps.push((p.item, var, true));
-            }
+            steps.extend(pieces.iter().map(restore_step));
+            must.extend(pieces);
         } else {
             st.pov_hidden_upper = Some((hp, pieces));
         }
     }
     if let Some(pos) = st.added_nude.iter().position(|(p, _)| *p == ped) {
         let (_, pieces) = st.added_nude.remove(pos);
-        for p in pieces {
-            steps.push((p.item, p.variant, false));
-        }
+        steps.extend(pieces.iter().map(|p| (p.item, p.variant, false)));
+        drop = pieces;
     }
     if let Some(pos) = st.saved.iter().position(|(p, _)| *p == ped) {
         let (_, pieces) = st.saved.remove(pos);
-        for p in pieces {
-            let var = if p.variant == 0 { BASE_VARIANT } else { p.variant };
-            steps.push((p.item, var, true));
-        }
+        steps.extend(pieces.iter().map(restore_step));
+        must.extend(pieces);
     }
-    if !steps.is_empty() {
+    if steps.is_empty() {
+        st.worn_before.retain(|w| w.ped != ped);
+    } else {
+        begin_redress(st, ped, must, drop);
         st.atomic_batches.push_back(AtomicClothBatch { ped, steps, retries: 0, label: "restore" });
         HAS_WORK.store(true, Ordering::Release);
     }
@@ -1602,7 +1929,10 @@ pub fn request_restore_all() {
     // Allow subsequent scenes to re-pin the male skin-tone genital pack in VRAM after removal.
     LAST_PRELOADED_MALE_SIG.store(u64::MAX, Ordering::Relaxed);
     let Ok(mut st) = STATE.lock() else { return };
-    st.atomic_batches.clear();
+    let st = &mut *st;
+    // Whoever is already being dressed goes on: this can be called twice for one scene.
+    let redress = &st.redress;
+    st.atomic_batches.retain(|b| b.label == "restore" && redress.iter().any(|j| j.worn.ped == b.ped));
     st.targets.clear();
     let added = std::mem::take(&mut st.added_nude);
     let mut saved = std::mem::take(&mut st.saved);
@@ -1655,11 +1985,15 @@ pub fn request_restore_all() {
             }
         }
         if !steps.is_empty() {
+            let of = |l: &[(usize, Vec<Piece>)]| l.iter().filter(|(p, _)| *p == ped).flat_map(|(_, v)| v.clone()).collect();
+            begin_redress(st, ped, of(&saved), of(&added));
             st.atomic_batches.push_back(AtomicClothBatch { ped, steps, retries: 0, label: "restore" });
         }
     }
+    st.worn_before.clear();
 
     if !st.atomic_batches.is_empty()
+        || !st.redress.is_empty()
         || !st.entity_cmds.is_empty()
         || !st.prop_cmds.is_empty()
         || !st.hidden_objects.is_empty()
@@ -1710,6 +2044,9 @@ unsafe fn put_pieces_atomic_locked(ped: usize, steps: &[(u32, u32, bool)]) -> Re
     let b = base();
     if b == 0 || !is_ped_live(ped) {
         return Err(1);
+    }
+    if steps.iter().any(|&(item, _, add)| add && is_non_protag_genitals_item(item)) && !crate::adult::ok(ped, "body details") {
+        return Err(ERR_NOT_ADULT);
     }
     let Some(ped_handle) = (unsafe { rd::<u32>(ped + 0x9C) }) else { return Err(1) };
     unsafe {
@@ -1897,7 +2234,7 @@ fn enforce_keep_stripped(now_ms: u64) {
         st.targets.clone()
     };
     for t in targets {
-        if !is_ped_live(t.ped) || t.level == StripLevel::None {
+        if !is_ped_live(t.ped) || t.level == StripLevel::None || !crate::adult::ok(t.ped, "undress") {
             continue;
         }
         let cur = worn_pieces(t.ped);
@@ -2325,6 +2662,10 @@ fn pump_one_locked(now_ms: u64, allow_entity_cmds: bool) {
     //    fallback so `APPLY_OUTFIT`'s 24-layer limit `[comp + 0x154] <= 23` is never overflowed).
     //    Distinct peds (Jason + Mandy) can submit in the same pump so both strip/restore immediately.
     if now_ms.saturating_sub(LAST_STEP_MS.load(Ordering::Relaxed)) >= 40 {
+        let failed = STATE.lock().map(|mut st| pump_redress(&mut st, now_ms)).unwrap_or_default();
+        for ped in failed {
+            send_home_undressed(ped);
+        }
         let mut submitted_peds: [usize; 2] = [0; 2];
         let mut submitted_count = 0usize;
         for _ in 0..2 {
@@ -2333,14 +2674,30 @@ fn pump_one_locked(now_ms: u64, allow_entity_cmds: bool) {
                 let idx = st
                     .atomic_batches
                     .iter()
-                    .position(|b| !submitted_peds[..submitted_count].contains(&b.ped));
+                    .position(|b| {
+                        !submitted_peds[..submitted_count].contains(&b.ped)
+                            && !(b.label == "restore" && st.redress.iter().any(|j| j.worn.ped == b.ped && !j.ready))
+                            // In mid-scene a request can wait until her pieces are back.
+                            && (b.label == "restore"
+                                || !st.worn_before.iter().any(|w| w.ped == b.ped)
+                                || would_lose_worn(b.ped).is_empty())
+                    });
                 idx.and_then(|i| st.atomic_batches.remove(i))
             };
             let Some(mut batch) = batch_opt else { break };
             LAST_STEP_MS.store(now_ms, Ordering::Relaxed);
             submitted_peds[submitted_count] = batch.ped;
             submitted_count += 1;
-            if is_ped_live(batch.ped) {
+            // Dressing never waits for the adults-only check; only body details are left out if it says no.
+            if !batch_undresses(batch.label)
+                && batch.steps.iter().any(|&(item, _, add)| add && is_non_protag_genitals_item(item))
+                && !crate::adult::ok(batch.ped, "body details")
+            {
+                batch.steps.retain(|&(item, _, add)| !add || !is_non_protag_genitals_item(item));
+            }
+            if is_ped_live(batch.ped)
+                && (!batch_undresses(batch.label) || crate::adult::ok(batch.ped, "undress"))
+            {
                 let (layers_before, req_mode_before) = ped_comp_diag(batch.ped).unwrap_or((u32::MAX, u8::MAX));
                 let res = unsafe { put_pieces_atomic_locked(batch.ped, &batch.steps) };
                 match res {
@@ -2375,6 +2732,8 @@ fn pump_one_locked(now_ms: u64, allow_entity_cmds: bool) {
     let still_busy = {
         let Ok(st) = STATE.lock() else { return };
         !st.atomic_batches.is_empty()
+            || !st.redress.is_empty()
+            || !st.worn_before.is_empty()
             || !st.targets.is_empty()
             || !st.locked.is_empty()
             || !st.entity_cmds.is_empty()
@@ -2423,11 +2782,15 @@ pub(crate) fn with_natives_lock(f: impl FnOnce()) {
 pub(crate) fn pump_under_natives_lock() {
     let undress_work = HAS_WORK.load(Ordering::Acquire);
     let escort_t0 = crate::escort::has_tid0_work();
-    if !undress_work && !escort_t0 {
+    let scene_prompt_work = crate::scene_prompts::has_work();
+    if !undress_work && !escort_t0 && !scene_prompt_work {
         return;
     }
     with_natives_lock(|| {
         let now = crate::now_ms();
+        if scene_prompt_work {
+            crate::scene_prompts::pump_locked(now);
+        }
         if undress_work {
             pump_one_locked(now, true);
         }
@@ -2445,7 +2808,8 @@ pub extern "win64" fn hook_every_frame_stream() {
     let preload_ped = PRELOAD_PED.load(Ordering::Acquire);
     let preload_male_ped = PRELOAD_MALE_PED.load(Ordering::Acquire);
     let preload_look = PRELOAD_LOOK_PENDING.load(Ordering::Acquire);
-    if preload_ped != 0 || preload_male_ped != 0 || preload_look {
+    let dress_look = DRESS_LOOK_PENDING.load(Ordering::Acquire);
+    if preload_ped != 0 || preload_male_ped != 0 || preload_look || dress_look {
         let entered = IN_STREAM_HOOK.with(|f| {
             if f.get() {
                 false
@@ -2455,6 +2819,13 @@ pub extern "win64" fn hook_every_frame_stream() {
             }
         });
         if entered {
+            if dress_look {
+                let job = DRESS_LOOK.lock().ok().and_then(|mut g| g.take());
+                if let Some((model, look)) = job {
+                    crate::rva::request_load_look_on_stream_thread(model, look);
+                }
+                DRESS_LOOK_PENDING.store(false, Ordering::Release);
+            }
             if preload_look && PRELOAD_LOOK_PENDING.swap(false, Ordering::AcqRel) {
                 let job = PRELOAD_LOOK.lock().ok().and_then(|mut g| g.take());
                 if let Some((model_idx, look12)) = job {
@@ -2769,7 +3140,11 @@ pub extern "win64" fn hook_unlock(mtx: usize) {
         let flirt_work = crate::flirt::has_script_work();
         let strip_club_work = crate::strip_club::has_script_work();
         let strangers_work = crate::strangers::has_script_work();
+        let scene_prompt_work = crate::scene_prompts::has_work();
+        let focus_work = crate::focus::has_work(crate::now_ms());
         if undress_work
+            || focus_work
+            || scene_prompt_work
             || bootycall_work
             || fappages_prompt_work
             || pester_prompt_work
@@ -2787,6 +3162,13 @@ pub extern "win64" fn hook_unlock(mtx: usize) {
                 }
             });
             if entered {
+                // First, so the scene's prompts are gone before any other prompt comes back.
+                if scene_prompt_work {
+                    crate::scene_prompts::pump_locked(crate::now_ms());
+                }
+                if focus_work {
+                    crate::focus::pump_locked(crate::now_ms());
+                }
                 if undress_work {
                     pump_one_locked(crate::now_ms(), false);
                 }
@@ -3007,5 +3389,283 @@ mod tests {
         assert!(!POV_UPPER_HIDE_SLOTS.contains(&joaat32("bodylowers")));
         assert!(!POV_UPPER_HIDE_SLOTS.contains(&joaat32("male_genitals")));
         assert!(!POV_UPPER_HIDE_SLOTS.contains(&joaat32("genitalhair")));
+    }
+}
+
+#[cfg(test)]
+mod dress_tests {
+    use super::*;
+    use crate::sim;
+
+    const SHOES: [u32; 4] = [0xBAA5_E93E, 0x1E2F_0834, 0, 0xD7C6_BADD];
+    const TOP: [u32; 4] = [0x8427_02DE, BASE_VARIANT, 0, 0x3459_6CE1];
+    const UNDIES: [u32; 4] = [0x420F_2B74, BASE_VARIANT, 0, 0x4E34_7DC1];
+    const SOCKS: [u32; 4] = [0xC5E1_03AE, BASE_VARIANT, 0, 0x7B42_0F92];
+    const HAIR: [[u32; 4]; 3] = [[0xA1, 5, 0, 0x71], [0xA2, 0, 0, 0x72], [0xA3, 7, 0, 0x73]];
+
+    /// Dresses ped `i` like the woman of the log: 28 pieces, four of them clothes.
+    fn dress(i: usize) -> Vec<u32> {
+        let mut list = vec![SHOES, TOP, UNDIES, SOCKS];
+        list.extend(HAIR);
+        list.extend((0..21).map(|n| [0xB00 + n, 0, 0, 0x900 + n]));
+        sim::set_worn(i, &list);
+        assert_eq!(worn_pieces(sim::ped(i)).len(), 28);
+        sim::worn_items(i)
+    }
+    fn run(from: u64, to: u64) {
+        for t in (from..to).step_by(50) {
+            pump_one_locked(t, true);
+            hook_every_frame_stream();
+        }
+    }
+    fn idle() -> bool {
+        let st = STATE.lock().unwrap();
+        st.redress.is_empty() && st.worn_before.is_empty() && st.atomic_batches.is_empty()
+    }
+    fn undress(t: u64) {
+        request_strip(sim::ped(0), StripLevel::Full, false);
+        request_strip(sim::ped(1), StripLevel::Full, true);
+        run(t, t + 2_500);
+        for i in 0..2 {
+            assert!(worn_pieces(sim::ped(i)).iter().all(|&p| !piece_should_strip(p, StripLevel::Full)), "{i}");
+        }
+    }
+
+    #[test]
+    fn what_was_unloaded_during_the_scene_comes_back_with_the_hair() {
+        sim::isolated("undress::dress_tests::what_was_unloaded_during_the_scene_comes_back_with_the_hair", || {
+            let gone: Vec<u32> = [TOP[0]].into_iter().chain(HAIR.map(|h| h[0])).collect();
+            let mut t = 1_000;
+            // In mid-scene, with time to load them again; at the very end; nothing unloaded (a phone date).
+            for (n, when) in ["during", "at the end", "never"].into_iter().enumerate() {
+                let before = [dress(0), dress(1)];
+                undress(t);
+                assert!(sim::worn_items(1).len() > 24, "{when}: the hair is still on");
+                if n == 0 {
+                    sim::unload(&gone, 4);
+                    run(t + 2_500, t + 30_000);
+                }
+                if n == 1 {
+                    sim::unload(&gone, 4);
+                }
+                let tries = sim::wardrobe_use().0;
+                request_restore_all();
+                run(t + 30_000, t + 40_000);
+                assert_eq!([sim::worn_items(0), sim::worn_items(1)], before, "{when}");
+                assert!(idle(), "{when}");
+                assert_eq!(sim::wardrobe_use().0 - tries, 2, "{when}: one request each");
+                t += 50_000;
+            }
+        });
+    }
+
+    /// The two cases in the user's log: a look from the street that the game drops while the scene lasts.
+    #[test]
+    fn the_two_real_cases() {
+        sim::isolated("undress::dress_tests::the_two_real_cases", || {
+            let woman = |clothes: &[(u32, u32, u32)], others: u32| {
+                let mut l: Vec<[u32; 4]> = clothes.iter().map(|&(slot, item, var)| [item, var, 0, slot]).collect();
+                l.extend((0..others).map(|n| [0xC00 + n, 0, 0, 0x900 + n]));
+                sim::set_worn(1, &l);
+                sim::worn_items(1)
+            };
+            let b = BASE_VARIANT;
+            let first = [(0xD7C6_BADD, 0xBAA5_E93E, 0x1E2F_0834), (0x3459_6CE1, 0x8427_02DE, b), (0x4E34_7DC1, 0x420F_2B74, b), (0x7B42_0F92, 0xC5E1_03AE, b)];
+            let second = [(0x1B2A_E76C, 0x6150_9E26, b), (0xA997_270C, 0x8CA9_88CB, b), (0x4E34_7DC1, 0xE636_C751, b), (0xD7C6_BADD, 0xC363_2EF0, 0x2092_51C0), (0x7FE8_4E9E, 0x6A8C_49C2, b)];
+            let mut t = 1_000;
+            // (clothes, other pieces, unloaded, pieces she was left with in the log)
+            for (clothes, others, gone, left) in [
+                (&first[..], 24, vec![0x8427_02DE, 0xC00, 0xC01, 0xC02], 24),
+                (&second[..], 27, vec![0x6150_9E26, 0x8CA9_88CB, 0xE636_C751, 0xC363_2EF0, 0xC00, 0xC01, 0xC02], 25),
+            ] {
+                let before = woman(clothes, others);
+                assert_eq!(before.len() - gone.len(), left);
+                request_strip(sim::ped(1), StripLevel::Full, true);
+                run(t, t + 3_000);
+                sim::unload(&gone, 5);
+                run(t + 3_000, t + 35_000);
+                for head in [0xC00, 0xC01, 0xC02] {
+                    assert!(sim::worn_items(1).contains(&head));
+                }
+                request_restore_all();
+                run(t + 35_000, t + 40_000);
+                assert_eq!(sim::worn_items(1), before);
+                assert!(idle());
+                t += 50_000;
+            }
+        });
+    }
+
+    #[test]
+    fn she_never_loses_her_head_and_goes_home_if_it_cannot_be_done() {
+        sim::isolated("undress::dress_tests::she_never_loses_her_head_and_goes_home_if_it_cannot_be_done", || {
+            crate::prompt::sim_prompts::install();
+            sim::set_pos(1, 1.5);
+            crate::bootycall::request_adopt_live_companion(sim::ped(1), "Valeria", false);
+            for i in 0..3 {
+                unsafe { crate::bootycall::pump_script_thread_locked(100 + i * 200) };
+            }
+            assert!(crate::bootycall::following_companion_name(sim::ped(1)).is_some());
+            dress(1);
+            undress(1_000);
+            // The hair is gone from memory just as he undresses her: it waits.
+            dress(1);
+            sim::unload(&[HAIR[0][0]], u32::MAX);
+            let dressed = sim::worn_items(1);
+            request_strip(sim::ped(1), StripLevel::Full, true);
+            run(3_500, 5_500);
+            assert_eq!(sim::worn_items(1), dressed, "nothing asked for that would take the hair off");
+            sim::unload(&[], 0);
+            run(5_500, 6_000);
+            assert!(sim::worn_items(1).len() < dressed.len() && sim::worn_items(1).contains(&HAIR[0][0]));
+            // The head is gone from memory and does not come back.
+            sim::unload(&[HAIR[0][0], TOP[0]], u32::MAX);
+            let naked = sim::worn_items(1);
+            request_restore_all();
+            run(6_000, 6_500);
+            assert_eq!(sim::worn_items(1), naked);
+            run(6_500, 40_000);
+            assert_eq!(sim::worn_items(1), naked, "head and hair stay on");
+            assert!(idle());
+            sim::take_calls();
+            unsafe { crate::bootycall::pump_script_thread_locked(41_000) };
+            assert!(sim::take_calls().contains(&sim::Call::Wander(1)), "sent home");
+        });
+    }
+
+    #[test]
+    fn without_her_top_she_goes_home_and_without_her_shoes_she_stays() {
+        sim::isolated("undress::dress_tests::without_her_top_she_goes_home_and_without_her_shoes_she_stays", || {
+            crate::prompt::sim_prompts::install();
+            sim::set_pos(1, 1.5);
+            let mut t = 1_000;
+            for (piece, stays) in [(SOCKS, true), (TOP, false)] {
+                if crate::bootycall::active_companion_ped().is_none() {
+                    crate::bootycall::request_adopt_live_companion(sim::ped(1), "Valeria", false);
+                    unsafe { crate::bootycall::pump_script_thread_locked(t) };
+                }
+                dress(1);
+                undress(t);
+                sim::unload(&[piece[0]], u32::MAX);
+                request_restore_all();
+                run(t + 5_000, t + 45_000);
+                assert!(idle());
+                sim::take_calls();
+                unsafe { crate::bootycall::pump_script_thread_locked(t + 46_000) };
+                assert_eq!(sim::take_calls().contains(&sim::Call::Wander(1)), !stays, "{piece:x?}");
+                sim::unload(&[], 0);
+                t += 60_000;
+            }
+        });
+    }
+
+    #[test]
+    fn a_piece_left_out_is_asked_for_again_and_only_that_one() {
+        sim::isolated("undress::dress_tests::a_piece_left_out_is_asked_for_again_and_only_that_one", || {
+            let before = dress(1);
+            undress(1_000);
+            sim::refuse_once(&[TOP[0]]);
+            request_restore_ped(sim::ped(1));
+            run(5_000, 5_500);
+            assert_eq!(sim::worn_items(1).len(), 27);
+            run(5_500, 9_000);
+            assert_eq!(sim::worn_items(1), before);
+            assert!(STATE.lock().unwrap().redress.is_empty());
+        });
+    }
+
+    #[test]
+    fn it_stops_trying_and_the_rest_goes_back() {
+        sim::isolated("undress::dress_tests::it_stops_trying_and_the_rest_goes_back", || {
+            let mut want = dress(1);
+            undress(1_000);
+            sim::unload(&[TOP[0]], u32::MAX);
+            let tries = sim::wardrobe_use().0;
+            request_restore_all();
+            run(5_000, 60_000);
+            want.retain(|&i| i != TOP[0]);
+            assert_eq!(sim::worn_items(1), want);
+            assert!(idle());
+            assert!(sim::wardrobe_use().0 - tries <= 2 + DRESS_MAX_TRIES as usize);
+        });
+    }
+
+    #[test]
+    fn cut_short_twice_or_refused_she_is_still_dressed() {
+        sim::isolated("undress::dress_tests::cut_short_twice_or_refused_she_is_still_dressed", || {
+            let before = dress(1);
+            // Cut before the undressing itself was over, and ended twice.
+            request_strip(sim::ped(1), StripLevel::Full, true);
+            run(1_000, 1_050);
+            sim::unload(&[TOP[0], HAIR[0][0]], 2);
+            request_restore_all();
+            run(1_050, 1_100);
+            request_restore_all();
+            request_restore_ped(sim::ped(1));
+            run(1_100, 9_000);
+            assert_eq!(sim::worn_items(1), before);
+
+            // Undressed again before she was dressed.
+            undress(10_000);
+            sim::unload(&[TOP[0]], 5);
+            request_restore_all();
+            run(12_500, 12_600);
+            undress(12_600);
+            request_restore_all();
+            run(15_200, 25_000);
+            assert_eq!(sim::worn_items(1), before);
+
+            // The adults-only check says no by then: she is dressed all the same.
+            undress(30_000);
+            sim::set_data(1, sim::Data::ChildClass);
+            request_restore_all();
+            run(33_000, 36_000);
+            assert_eq!(sim::worn_items(1), before);
+            sim::set_data(1, sim::Data::Adult);
+
+            // Somebody else in her place is left alone.
+            undress(40_000);
+            sim::reuse_slot(1);
+            let naked = sim::worn_items(1);
+            request_restore_all();
+            run(43_000, 60_000);
+            assert_eq!(sim::worn_items(1), naked);
+            assert!(idle());
+        });
+    }
+
+    #[test]
+    fn lucia_and_jason_get_theirs() {
+        sim::isolated("undress::dress_tests::lucia_and_jason_get_theirs", || {
+            sim::set_model_key(crate::rva::LUCIA_MODEL_KEY);
+            assert!(is_lucia_ped(sim::ped(1)));
+            let before = [dress(0), dress(1)];
+            undress(1_000);
+            sim::unload(&[TOP[0], HAIR[1][0]], 1);
+            request_restore_all();
+            run(4_000, 12_000);
+            assert_eq!([sim::worn_items(0), sim::worn_items(1)], before);
+        });
+    }
+
+    #[test]
+    fn what_the_player_changed_is_not_undone() {
+        let p = |item, slot| Piece { item, variant: 0, slot };
+        let mut job = Redress {
+            worn: Worn { ped: 1, handle: 1, model: 1, pieces: vec![p(1, 10), p(2, 20), p(3, 30)], hunt: LookHunt::default(), next_ms: 0, said_unloaded: false },
+            must: vec![p(1, 10)],
+            drop: vec![p(9, 90)],
+            ready: false,
+            sent: false,
+            check_ms: 0,
+            give_up_loading_ms: 0,
+            tries: 0,
+        };
+        // New hair (20) stays; the shirt the mod took goes back; what the mod added comes off.
+        let now = [p(7, 20), p(8, 10), p(9, 90)];
+        assert_eq!(redress_diff(&job, &now), (vec![p(1, 10), p(3, 30)], vec![p(9, 90)]));
+        // Something of the same kind that was already there is not a replacement.
+        job.worn.pieces.push(p(4, 20));
+        assert_eq!(redress_diff(&job, &[p(1, 10), p(3, 30), p(4, 20)]).0, vec![p(2, 20)]);
     }
 }

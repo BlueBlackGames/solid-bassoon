@@ -21,6 +21,8 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 use windows_sys::Win32::System::Memory::{PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualProtect};
 
+use crate::double_load::{self, Verdict};
+
 const TITLE_ENTRY_RVA: usize = 0x056A_1EC8;
 const TITLE_ENTRY_BYTES: [u8; 14] = [
     0x48, 0x83, 0xEC, 0x28,
@@ -164,6 +166,23 @@ unsafe fn inspect_title_image(base: usize) -> Option<u32> {
     Some(tls_index)
 }
 
+/// Fork: for an image as big as the game that `inspect_title_image` refused, the bytes found
+/// where the game's entry should be (for the log only).
+unsafe fn unexpected_entry_bytes(base: usize) -> Option<[u8; 14]> {
+    if base < 0x10000 || unsafe { (base as *const u16).read_unaligned() } != 0x5A4D {
+        return None;
+    }
+    let pe_off = unsafe { ((base + 0x3C) as *const u32).read_unaligned() } as usize;
+    if pe_off > 0x1000 || unsafe { ((base + pe_off) as *const u32).read_unaligned() } != 0x0000_4550 {
+        return None;
+    }
+    let size_of_image = unsafe { ((base + pe_off + 24 + 56) as *const u32).read_unaligned() };
+    if size_of_image < MIN_TITLE_IMAGE_SIZE {
+        return None;
+    }
+    Some(unsafe { ((base + TITLE_ENTRY_RVA) as *const [u8; 14]).read_unaligned() })
+}
+
 unsafe fn arm_one_shot_entry_hook(base: usize) -> bool {
     let target = (base + TITLE_ENTRY_RVA) as *mut u8;
     let mut old = 0u32;
@@ -197,9 +216,19 @@ unsafe extern "system" fn hook_load_library_ex_w(
         if let Some(tls_idx) = unsafe { inspect_title_image(base) } {
             TITLE_BASE.store(base, Ordering::Release);
             TITLE_TLS_INDEX.store(tls_idx, Ordering::Release);
+            crate::init_logging();
             if unsafe { arm_one_shot_entry_hook(base) } {
                 ENTRY_INSTALLED.store(true, Ordering::Release);
+                tracing::info!("bootstrap: game image at {base:#x}; waiting for the runner to call its entry");
+            } else {
+                tracing::error!("bootstrap: game image at {base:#x}, but its entry could not be patched; VISF will not start");
             }
+        } else if let Some(bytes) = unsafe { unexpected_entry_bytes(base) } {
+            crate::init_logging();
+            tracing::warn!(
+                "bootstrap: {} at {base:#x} is as big as the game but holds {bytes:02x?} at the game's entry; ignored",
+                double_load::module_name(base)
+            );
         }
     }
     h
@@ -271,8 +300,31 @@ unsafe extern "system" fn title_entry_trampoline(param: *mut c_void) -> u32 {
     }
 
     if !BOOTSTRAPPED.swap(true, Ordering::AcqRel) {
-        let text_b0 = unsafe { ((base + RVA_TEXT_LOOKUP) as *const u8).read_volatile() };
-        if text_b0 != 0xE9 {
+        crate::init_logging();
+        let settings_hooked = bbc_mods::pause_entries::settings_functions_hooked(base);
+        let start = match unsafe { double_load::inspect(base + RVA_TEXT_LOOKUP, base, settings_hooked) } {
+            Verdict::NotHooked => {
+                tracing::info!("bootstrap: game entry reached; the text lookup is not hooked; starting");
+                true
+            }
+            Verdict::Foreign(d) => {
+                tracing::info!(
+                    "bootstrap: game entry reached; the text lookup is already hooked by {} (jumps to {:#x}, {settings_hooked}/3 settings functions hooked); starting, VISF chains in front of it",
+                    double_load::module_name(d.owner),
+                    d.first
+                );
+                true
+            }
+            Verdict::AlreadyActive(d) => {
+                tracing::warn!(
+                    "bootstrap: game entry reached; VISF / BBC Mods is already active in {} (text lookup jumps to {:#x}); this copy does not start",
+                    double_load::module_name(d.owner),
+                    d.first
+                );
+                false
+            }
+        };
+        if start {
             crate::bbc_mod_init(base, tls_idx);
             init_sibling_plugins(base, tls_idx);
         }
@@ -290,8 +342,14 @@ pub unsafe extern "system" fn DllMain(hinst: HMODULE, reason: u32, _reserved: *m
     if reason == DLL_PROCESS_ATTACH {
         SELF_MODULE.store(hinst as usize, Ordering::Release);
         unsafe { DisableThreadLibraryCalls(hinst) };
-        if !is_xinput_loader_active() && !is_gui_launcher_host() {
-            let _ = unsafe { patch_host_iat_load_library_ex_w() };
+        if is_xinput_loader_active() {
+            crate::boot_note("VISF 0.1.25 (VISF-VISE-Port 1.0.0) loaded; VISF's own xinput1_4.dll is active and must start it");
+        } else if !is_gui_launcher_host() {
+            if unsafe { patch_host_iat_load_library_ex_w() } {
+                crate::boot_note("VISF 0.1.25 (VISF-VISE-Port 1.0.0) loaded; waiting for the runner to load the game");
+            } else {
+                crate::boot_note("VISF 0.1.25 (VISF-VISE-Port 1.0.0) loaded, but the runner does not import LoadLibraryExW; VISF will not start");
+            }
         }
     }
     1

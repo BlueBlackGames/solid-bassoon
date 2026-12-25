@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Instant, SystemTime};
 
+use bbc_mods::switches::{Repeated, merged};
+
 use crate::gamepad;
 
 /// Win32 mouse & modifier virtual-key codes + synthetic wheel codes for KB+M bindings.
@@ -67,6 +69,14 @@ pub enum Action {
     NudgeRotLeft,
     NudgeRotRight,
     NudgeReset,
+    /// Fork: folds the scene panel.
+    FoldPanel,
+    /// Fork: "Spend Time" and "Flirt" on the focused person.
+    FocusUse,
+    /// Fork: the second option on the focused person, with `intimacy.focus_direct`.
+    FocusSecond,
+    /// Fork: "Send Home" on the focused person, held.
+    FocusHome,
 }
 
 impl Action {
@@ -103,6 +113,10 @@ impl Action {
         Action::NudgeRotLeft,
         Action::NudgeRotRight,
         Action::NudgeReset,
+        Action::FoldPanel,
+        Action::FocusUse,
+        Action::FocusSecond,
+        Action::FocusHome,
     ];
 
     pub const fn ini_key(self) -> &'static str {
@@ -139,6 +153,52 @@ impl Action {
             Self::NudgeRotLeft => "nudge_rot_left",
             Self::NudgeRotRight => "nudge_rot_right",
             Self::NudgeReset => "nudge_reset",
+            Self::FoldPanel => "fold_panel",
+            Self::FocusUse => "focus_use",
+            Self::FocusSecond => "focus_second",
+            Self::FocusHome => "focus_send_home",
+        }
+    }
+
+    /// Fork: its name in the menu.
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::OpenModal => "Choice Dialog",
+            Self::QuickStart => "Quick Start",
+            Self::EndScene => "End Scene",
+            Self::SpendTime => "Spend Time",
+            Self::SendHome => "Dismiss Partner",
+            Self::NextStage => "Next Stage",
+            Self::PrevStage => "Previous Stage",
+            Self::NextPack => "Next Pack",
+            Self::PrevPack => "Previous Pack",
+            Self::SpeedUp => "Speed Up",
+            Self::SpeedDown => "Speed Down",
+            Self::CycleCamera => "Cycle Camera",
+            Self::CycleOutfit => "Cycle Outfit",
+            Self::MoveMod => "Move Scene",
+            Self::CamYawLeft => "Look Left",
+            Self::CamYawRight => "Look Right",
+            Self::CamPitchUp => "Look Up",
+            Self::CamPitchDown => "Look Down",
+            Self::CamZoomIn => "Zoom In",
+            Self::CamZoomOut => "Zoom Out",
+            Self::ErectDown => "Erection Down",
+            Self::ErectUp => "Erection Up",
+            Self::NudgeTarget => "Choose Who To Move",
+            Self::NudgeLeft => "Move Left",
+            Self::NudgeRight => "Move Right",
+            Self::NudgeForward => "Move Forward",
+            Self::NudgeBack => "Move Back",
+            Self::NudgeDown => "Move Down",
+            Self::NudgeUp => "Move Up",
+            Self::NudgeRotLeft => "Rotate Left",
+            Self::NudgeRotRight => "Rotate Right",
+            Self::NudgeReset => "Reset Position",
+            Self::FoldPanel => "Hide / Show Controls",
+            Self::FocusUse => "Focus: Spend Time / Flirt",
+            Self::FocusSecond => "Focus: Second Option",
+            Self::FocusHome => "Focus: Send Home (Hold)",
         }
     }
 
@@ -178,7 +238,7 @@ impl Preset {
             Self::Tkl => "TKL / 60% (No Numpad)",
             Self::VodkaSafe => "VODKA-Safe (No F7/F10)",
             Self::VodkaTkl => "VODKA + TKL",
-            Self::Custom => "Custom (intimacy-keys.ini)",
+            Self::Custom => "Custom (your keys)",
         }
     }
 
@@ -392,9 +452,16 @@ pub enum PadAction {
     ResetPos,
     ErectUp,
     ErectDown,
+    /// Fork: the rows on whoever is focused on foot.
+    FocusUse,
+    FocusSecond,
+    FocusHome,
 }
 
 impl PadAction {
+    /// Fork: the three rows of the focus.
+    pub const FOCUS: [PadAction; 3] = [PadAction::FocusUse, PadAction::FocusSecond, PadAction::FocusHome];
+
     pub const ALL: &'static [PadAction] = &[
         PadAction::SpendTime,
         PadAction::SendHome,
@@ -413,6 +480,9 @@ impl PadAction {
         PadAction::ResetPos,
         PadAction::ErectUp,
         PadAction::ErectDown,
+        PadAction::FocusUse,
+        PadAction::FocusSecond,
+        PadAction::FocusHome,
     ];
 
     pub const fn ini_key(self) -> &'static str {
@@ -434,6 +504,9 @@ impl PadAction {
             Self::ResetPos => "pad_reset_pos",
             Self::ErectUp => "pad_erect_up",
             Self::ErectDown => "pad_erect_down",
+            Self::FocusUse => "pad_focus_use",
+            Self::FocusSecond => "pad_focus_second",
+            Self::FocusHome => "pad_focus_send_home",
         }
     }
 
@@ -505,6 +578,39 @@ impl PadBind {
     }
 }
 
+/// Fork: E, and Shift. The second option's key is only chosen here.
+const FOCUS_USE: KeyPair = KeyPair::single(b'E' as i32);
+const FOCUS_HOME: KeyPair = KeyPair::single(VK_SHIFT);
+const FOCUS_SECOND: KeyPair = KeyPair::single(b'C' as i32);
+
+/// Fork: when an action's keys are read. Two actions clash only if they can be read at the same time.
+fn read_in(action: Action) -> u8 {
+    const SCENE: u8 = 1;
+    /// Out of a scene, with the game's own prompts.
+    const ROAM: u8 = 2;
+    /// Out of a scene, with somebody focused: "Spend Time" and "Send Home" are offered there only.
+    const FOCUS: u8 = 4;
+    match action {
+        Action::OpenModal | Action::QuickStart => ROAM | FOCUS,
+        Action::SpendTime | Action::SendHome => ROAM,
+        Action::FocusUse | Action::FocusSecond | Action::FocusHome => FOCUS,
+        _ => SCENE,
+    }
+}
+
+/// Fork: read as "is it down", with or without Ctrl, Alt or Shift.
+fn read_held(action: Action) -> bool {
+    use Action::*;
+    matches!(action, CamYawLeft | CamYawRight | CamPitchUp | CamPitchDown | CamZoomIn | CamZoomOut | FocusUse | FocusSecond | FocusHome)
+}
+
+fn clash(a: Action, x: KeyPair, b: Action, y: KeyPair) -> bool {
+    let same = |c: KeyChord, d: KeyChord| {
+        !c.is_none() && c.key == d.key && (c.modifier == d.modifier || read_held(a) || read_held(b))
+    };
+    a != b && read_in(a) & read_in(b) != 0 && [x.0, x.1].iter().any(|&c| same(c, y.0) || same(c, y.1))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bindings {
     pub preset: Preset,
@@ -555,6 +661,12 @@ impl Bindings {
         keys[Action::NudgeRotRight.idx()] = KeyPair::single(0x6A); // NumpadMul
         keys[Action::NudgeReset.idx()] = KeyPair::single(0x65); // Numpad5
 
+        // Fork: the scene panel and the options on whoever is focused
+        keys[Action::FoldPanel.idx()] = KeyPair::single(0x6E); // NumpadDec
+        keys[Action::FocusUse.idx()] = FOCUS_USE;
+        keys[Action::FocusSecond.idx()] = FOCUS_SECOND;
+        keys[Action::FocusHome.idx()] = FOCUS_HOME;
+
         // Apply VODKA-Safe overrides (avoid VODKA native F7 First Person & F10 Overlay)
         if matches!(preset, Preset::VodkaSafe | Preset::VodkaTkl) {
             keys[Action::OpenModal.idx()] = KeyPair::single(0x74); // F5
@@ -578,6 +690,7 @@ impl Bindings {
             keys[Action::NudgeRotLeft.idx()] = KeyPair::single(0xBC); // Comma (,)
             keys[Action::NudgeRotRight.idx()] = KeyPair::single(0xBE); // Period (.)
             keys[Action::NudgeReset.idx()] = KeyPair::single(0xBF); // Slash (/)
+            keys[Action::FoldPanel.idx()] = KeyPair::single(b'N' as i32);
         }
 
         let effective = if preset == Preset::Custom { Preset::Default } else { preset };
@@ -610,6 +723,9 @@ impl Bindings {
         pad[PadAction::ResetPos.idx()] = PadBind::combo(mv, gamepad::BTN_LTHUMB);
         pad[PadAction::ErectUp.idx()] = PadBind::NONE;
         pad[PadAction::ErectDown.idx()] = PadBind::NONE;
+        for (a, button) in PadAction::FOCUS.into_iter().zip(PAD_FOCUS) {
+            pad[a.idx()] = PadBind::single(button);
+        }
         pad
     }
 
@@ -635,6 +751,11 @@ impl Bindings {
     #[inline]
     pub fn get(&self, action: Action) -> KeyPair {
         self.keys[action.idx()]
+    }
+
+    /// Fork: the other action of the mod that `keys` would set off if `action` had them.
+    pub fn taken_by(&self, action: Action, keys: KeyPair) -> Option<Action> {
+        Action::ALL.iter().copied().find(|&other| clash(action, keys, other, self.get(other)))
     }
 
     #[inline]
@@ -732,6 +853,7 @@ impl Bindings {
             Action::NudgeRotLeft,
             Action::NudgeRotRight,
             Action::NudgeReset,
+            Action::FoldPanel,
         ] {
             s.push_pair_mods(self.keys[a.idx()]);
         }
@@ -746,7 +868,7 @@ impl Bindings {
 
     pub fn to_ini(&self) -> String {
         let mut s = String::from(
-            "; VISF (VI Sex Framework) Keybinds (Keyboard + Mouse + Controller) — edit here, in Pause Menu > Mod Settings > Intimacy, or in BBC Mod Manager.\r\n\
+            "; VISF (VI Sex Framework) Keybinds (Keyboard + Mouse + Controller) — edit here, in Pause Menu > VISF Settings > Intimacy, or in BBC Mod Manager.\r\n\
              ; Changes hot-reload automatically in-game (~1.5s).\r\n\
              ; Keyboard & Mouse names: F1..F12, Backspace, Tab, Enter, Space, Insert, Delete, Home, End, PageUp, PageDown,\r\n\
              ; Left, Right, Up, Down, A..Z, 0..9, Numpad0..Numpad9, NumpadDiv, NumpadMul, NumpadAdd, NumpadSub,\r\n\
@@ -771,7 +893,14 @@ impl Bindings {
         s
     }
 
+    #[cfg(test)]
     pub fn parse_ini(text: &str) -> Self {
+        Self::parse_file(text).0
+    }
+
+    /// Fork: also what the file starts from, its `preset` and `controller_swap_modifiers` lines.
+    fn parse_file(text: &str) -> (Self, Base) {
+        let text = text.trim_start_matches('\u{feff}');
         let mut preset_hint = Preset::Default;
         let mut swap_mod = false;
         let mut overrides: Vec<(Action, KeyPair)> = Vec::new();
@@ -817,8 +946,35 @@ impl Bindings {
         } else if b.detect_pad_preset() == "standard" {
             b.controller_swap_modifiers = false;
         }
-        b
+        (b, Base { preset: preset_hint, swap: swap_mod })
     }
+}
+
+/// Fork: what the keys that are not in the file follow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Base {
+    preset: Preset,
+    swap: bool,
+}
+
+/// Fork: `old` changed as little as possible so that it says `want`, starting from `base`.
+fn updated_ini(old: &[u8], want: &Bindings, base: Base) -> Vec<u8> {
+    let read = |b: &[u8]| Bindings::parse_file(&String::from_utf8_lossy(b));
+    let was = read(old).1;
+    let mut head: Vec<(&str, &str)> = Vec::new();
+    if was.preset != base.preset {
+        head.push(("preset", base.preset.id()));
+    }
+    if was.swap != base.swap {
+        head.push(("controller_swap_modifiers", if base.swap { "1" } else { "0" }));
+    }
+    let text = merged(old, &head, Repeated::Last);
+    let now = read(&text).0;
+    let keys = Action::ALL.iter().filter(|&&a| now.get(a) != want.get(a)).map(|&a| (a.ini_key(), want.get(a).format_ini()));
+    let pad = PadAction::ALL.iter().filter(|&&a| now.get_pad(a) != want.get_pad(a)).map(|&a| (a.ini_key(), want.get_pad(a).format_ini()));
+    let values: Vec<(&str, String)> = keys.chain(pad).collect();
+    let values: Vec<(&str, &str)> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    merged(&text, &values, Repeated::Last)
 }
 
 /// Live reverse map of the 16 native in-game UI icon-movie slots (`PadControl`) to their
@@ -1086,21 +1242,52 @@ fn load_kbm_icon_map() -> (KbmIconMap, Option<PathBuf>, Option<SystemTime>) {
     (fallback, None, None)
 }
 
-fn sanitize_crib_kb_binds(b: &mut Bindings, icon_map: &KbmIconMap) -> bool {
-    let mut changed = false;
+/// Puts the usual key in memory where the file has one that cannot work. Fork: the file is not written;
+/// returns what it says, so that a later save leaves those lines as they are.
+fn sanitize(b: &mut Bindings, icon_map: &KbmIconMap) -> Vec<(Action, KeyPair)> {
+    let mut left_out = Vec::new();
+    let mut reset = |b: &mut Bindings, action: Action, to: KeyPair, why: &str| {
+        let kp = b.get(action);
+        tracing::warn!(
+            "intimacy: {} = '{}' {why}; using '{}' (the file is not changed)",
+            action.ini_key(),
+            kp.format_ini(),
+            to.format_ini()
+        );
+        left_out.push((action, kp));
+        b.keys[action.idx()] = to;
+    };
     for action in [Action::SpendTime, Action::SendHome] {
-        let kp = b.keys[action.idx()];
+        let kp = b.get(action);
         if !kp.is_none() && icon_map.chord_to_icon_pad(kp).is_none() {
-            tracing::warn!(
-                "intimacy: {} = '{}' has no native keycap icon in active bindings.ini; resetting to Game Prompt (None)",
-                action.ini_key(),
-                kp.format_ini()
-            );
-            b.keys[action.idx()] = KeyPair::NONE;
-            changed = true;
+            reset(b, action, KeyPair::NONE, "has no native keycap icon in active bindings.ini");
         }
     }
-    changed
+    for (action, usual) in [(Action::FocusUse, FOCUS_USE), (Action::FocusSecond, FOCUS_SECOND), (Action::FocusHome, FOCUS_HOME)] {
+        let kp = b.get(action);
+        if kp != usual && (kp.0.modifier != 0 || !kp.1.is_none() || icon_map.vk_to_pad_btn(kp.0.key) == 0) {
+            reset(b, action, usual, "is not one single key that the game has an icon for");
+        }
+    }
+    if b.get(Action::FocusUse) == b.get(Action::FocusHome) {
+        let same = b.get(Action::FocusUse);
+        for (action, usual) in [(Action::FocusUse, FOCUS_USE), (Action::FocusHome, FOCUS_HOME)] {
+            if same != usual {
+                reset(b, action, usual, "is the same key as the other option on the focused person");
+            }
+        }
+    }
+    // The other two were there first.
+    let others = [b.get(Action::FocusUse), b.get(Action::FocusHome)];
+    if others.contains(&b.get(Action::FocusSecond)) {
+        let free = choice_options_for(Action::FocusSecond)
+            .iter()
+            .find(|kp| !others.contains(kp) && icon_map.vk_to_pad_btn(kp.0.key) != 0);
+        if let Some(&free) = free {
+            reset(b, Action::FocusSecond, free, "is the same key as another option on the focused person");
+        }
+    }
+    left_out
 }
 
 struct State {
@@ -1111,6 +1298,54 @@ struct State {
     last_check: Instant,
     last_mtime: Option<SystemTime>,
     initialized: bool,
+    /// Fork: the file's `preset` and `controller_swap_modifiers` lines.
+    base: Base,
+    /// Fork: what the file says of the actions that `sanitize` changed.
+    left_out: Vec<(Action, KeyPair)>,
+    /// Fork: the keys the file had when it was last read: always on offer in the menu.
+    start: Option<[KeyPair; Action::ALL.len()]>,
+    /// Fork: the last keys that were not a preset, and their base: "Custom (your keys)".
+    own: Option<(Preset, [KeyPair; Action::ALL.len()])>,
+}
+
+impl State {
+    /// Fork: takes the keys of the file.
+    fn load(&mut self, text: &str) {
+        (self.bindings, self.base) = Bindings::parse_file(text);
+        let icon_map = self.icon_map;
+        self.left_out = sanitize(&mut self.bindings, &icon_map);
+        self.bindings.preset = self.bindings.detect_preset();
+        self.start = Some(self.bindings.keys);
+        self.own = None;
+        self.keep_own();
+        for (i, &a) in Action::ALL.iter().enumerate() {
+            if let Some(b) = self.bindings.taken_by(a, self.bindings.get(a)).filter(|b| b.idx() > i) {
+                tracing::warn!("intimacy: {} and {} share a key ({})", a.ini_key(), b.ini_key(), self.bindings.get(a).format_ini());
+            }
+        }
+    }
+    fn keep_own(&mut self) {
+        if self.bindings.detect_preset() == Preset::Custom {
+            self.own = Some((self.base.preset, self.bindings.keys));
+        }
+    }
+    /// Fork: takes a change made to the file from outside, so that a save does not undo it.
+    fn read_if_changed(&mut self) {
+        let Some(path) = ini_path() else { return };
+        let Ok(mtime) = fs::metadata(&path).and_then(|m| m.modified()) else { return };
+        if self.last_mtime == Some(mtime) {
+            return;
+        }
+        let Ok(bytes) = fs::read(&path) else { return };
+        self.load(&String::from_utf8_lossy(&bytes));
+        self.last_mtime = Some(mtime);
+        tracing::info!(
+            "intimacy: hot-reloaded keybinds from {} (preset={}, swap_mod={})",
+            path.display(),
+            self.bindings.preset.id(),
+            self.bindings.controller_swap_modifiers
+        );
+    }
 }
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
@@ -1125,6 +1360,10 @@ fn state() -> &'static Mutex<State> {
             last_check: Instant::now(),
             last_mtime: None,
             initialized: false,
+            base: Base { preset: Preset::Default, swap: false },
+            left_out: Vec::new(),
+            start: None,
+            own: None,
         })
     })
 }
@@ -1143,7 +1382,7 @@ pub fn ini_path() -> Option<PathBuf> {
     Some(root.join("intimacy-keys.ini"))
 }
 
-fn write_ini_atomic(path: &Path, text: &str) -> Result<(), std::io::Error> {
+fn write_ini_atomic(path: &Path, text: &[u8]) -> Result<(), std::io::Error> {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -1171,33 +1410,31 @@ pub fn init() {
     g.bindings_ini_path = b_path;
     g.bindings_ini_mtime = b_mtime;
     let Some(path) = ini_path() else { return };
-    if let Ok(text) = fs::read_to_string(&path) {
-        g.bindings = Bindings::parse_ini(&text);
-        let icon_map = g.icon_map;
-        if sanitize_crib_kb_binds(&mut g.bindings, &icon_map) {
-            save_locked(&mut g);
-        } else {
-            g.last_mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
-        }
-        tracing::info!(
-            "intimacy: loaded keybinds from {} (preset={}, swap_mod={})",
-            path.display(),
-            g.bindings.preset.id(),
-            g.bindings.controller_swap_modifiers
-        );
-    } else {
-        // Default cleanly: auto-pick VODKA-Safe when running inside `vodka.exe` so F7/F10 don't collide!
-        let initial_preset = if running_in_vodka() { Preset::VodkaSafe } else { Preset::Default };
-        g.bindings = Bindings::for_preset(initial_preset);
-        let text = g.bindings.to_ini();
-        if write_ini_atomic(&path, &text).is_ok() {
+    let missing = match fs::read(&path) {
+        Ok(bytes) => {
+            g.load(&String::from_utf8_lossy(&bytes));
             g.last_mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
             tracing::info!(
-                "intimacy: wrote default keybinds ({}) to {}",
-                initial_preset.id(),
-                path.display()
+                "intimacy: loaded keybinds from {} (preset={}, swap_mod={})",
+                path.display(),
+                g.bindings.preset.id(),
+                g.bindings.controller_swap_modifiers
             );
+            return;
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+        Err(e) => {
+            tracing::warn!("intimacy: {} cannot be read ({e}); left as it is", path.display());
+            false
+        }
+    };
+    // Default cleanly: auto-pick VODKA-Safe when running inside `vodka.exe` so F7/F10 don't collide!
+    let initial_preset = if running_in_vodka() { Preset::VodkaSafe } else { Preset::Default };
+    let text = Bindings::for_preset(initial_preset).to_ini();
+    g.load(&text);
+    if missing && write_ini_atomic(&path, text.as_bytes()).is_ok() {
+        g.last_mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
+        tracing::info!("intimacy: wrote default keybinds ({}) to {}", initial_preset.id(), path.display());
     }
 }
 
@@ -1225,25 +1462,7 @@ pub fn current() -> Bindings {
             g.bindings_ini_mtime = Some(mtime);
             tracing::info!("intimacy: hot-reloaded native keycap icon map from {}", bpath.display());
         }
-        if let Some(path) = ini_path()
-            && let Ok(mtime) = fs::metadata(&path).and_then(|m| m.modified())
-            && g.last_mtime != Some(mtime)
-            && let Ok(text) = fs::read_to_string(&path)
-        {
-            g.bindings = Bindings::parse_ini(&text);
-            let icon_map = g.icon_map;
-            if sanitize_crib_kb_binds(&mut g.bindings, &icon_map) {
-                save_locked(&mut g);
-            } else {
-                g.last_mtime = Some(mtime);
-            }
-            tracing::info!(
-                "intimacy: hot-reloaded keybinds from {} (preset={}, swap_mod={})",
-                path.display(),
-                g.bindings.preset.id(),
-                g.bindings.controller_swap_modifiers
-            );
-        }
+        g.read_if_changed();
     }
     g.bindings.clone()
 }
@@ -1257,39 +1476,85 @@ pub fn crib_kb_to_icon_pad(kp: KeyPair) -> Option<PadBind> {
     g.icon_map.chord_to_icon_pad(kp)
 }
 
+/// Fork, tests only: the icons of the game run by VODKA with its own bindings.
+#[cfg(test)]
+pub fn sim_vodka_icons() {
+    let _ = current();
+    state().lock().unwrap().icon_map = KbmIconMap::vodka_default();
+}
+
+/// Fork: writes the changes into the file as it is now, and nothing else.
 fn save_locked(g: &mut State) {
     g.bindings.preset = g.bindings.detect_preset();
-    if let Some(path) = ini_path() {
-        let text = g.bindings.to_ini();
-        if write_ini_atomic(&path, &text).is_ok() {
-            g.last_mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
+    let Some(path) = ini_path() else { return };
+    let mut want = g.bindings.clone();
+    for &(action, keys) in &g.left_out {
+        want.keys[action.idx()] = keys;
+    }
+    let new = match fs::read(&path) {
+        Ok(old) => {
+            let new = updated_ini(&old, &want, g.base);
+            if new == old {
+                return;
+            }
+            new
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let text = want.to_ini();
+            g.base = Bindings::parse_file(&text).1;
+            text.into_bytes()
+        }
+        Err(e) => {
+            tracing::warn!("intimacy: {} not saved: it cannot be read ({e})", path.display());
+            return;
+        }
+    };
+    match write_ini_atomic(&path, &new) {
+        Ok(()) => g.last_mtime = fs::metadata(&path).and_then(|m| m.modified()).ok(),
+        Err(e) => tracing::warn!("intimacy: {} not saved: {e}", path.display()),
     }
 }
 
+/// Fork: `Custom` brings back the last keys that were not a preset.
 pub fn apply_preset(preset: Preset) {
-    if preset == Preset::Custom {
-        return;
-    }
     let Ok(mut g) = state().lock() else { return };
-    let swap = g.bindings.controller_swap_modifiers;
-    let pad = g.bindings.pad;
-    g.bindings = Bindings::for_preset(preset);
-    g.bindings.controller_swap_modifiers = swap;
-    g.bindings.pad = pad;
+    g.read_if_changed();
+    g.keep_own();
+    if preset == Preset::Custom {
+        let Some((base, keys)) = g.own else { return };
+        g.base.preset = base;
+        g.bindings.keys = keys;
+    } else {
+        g.base.preset = preset;
+        g.bindings.keys = Bindings::for_preset(preset).keys;
+    }
+    g.left_out.clear();
     save_locked(&mut g);
     tracing::info!("intimacy: keybind preset -> {}", preset.label());
 }
 
+/// Fork: the presets on offer: "Custom" only if there are keys of his own to go back to.
+pub fn preset_values() -> Vec<String> {
+    let custom = state().lock().is_ok_and(|g| g.own.is_some()) || current().preset == Preset::Custom;
+    [Preset::Default, Preset::Tkl, Preset::VodkaSafe, Preset::VodkaTkl, Preset::Custom]
+        .into_iter()
+        .filter(|&p| custom || p != Preset::Custom)
+        .map(|p| p.label().to_owned())
+        .collect()
+}
+
 pub fn set_action_keys(action: Action, pair: KeyPair) {
     let Ok(mut g) = state().lock() else { return };
+    g.read_if_changed();
     g.bindings.keys[action.idx()] = pair;
+    g.left_out.retain(|(a, _)| *a != action);
     save_locked(&mut g);
     tracing::info!("intimacy: keybind {} -> {}", action.ini_key(), pair.format_ini());
 }
 
 pub fn set_pad_bind(action: PadAction, bind: PadBind) {
     let Ok(mut g) = state().lock() else { return };
+    g.read_if_changed();
     g.bindings.pad[action.idx()] = bind;
     let pp = g.bindings.detect_pad_preset();
     if pp == "swapped" {
@@ -1303,6 +1568,8 @@ pub fn set_pad_bind(action: PadAction, bind: PadBind) {
 
 pub fn set_controller_swap(swap: bool) {
     let Ok(mut g) = state().lock() else { return };
+    g.read_if_changed();
+    g.base.swap = swap;
     g.bindings.controller_swap_modifiers = swap;
     g.bindings.pad = Bindings::pad_defaults(swap);
     save_locked(&mut g);
@@ -1477,11 +1744,13 @@ pub fn choice_options_for(action: Action) -> &'static [KeyPair] {
         KeyPair::combo(VK_CONTROL, b'R' as i32),  // Ctrl+R
         KeyPair::single(0x24),                    // Home
         KeyPair::single(VK_MBUTTON),              // MMB
+        KeyPair::single(b'5' as i32),
         KeyPair::NONE,
     ];
     const ERECT_UP: &[KeyPair] = &[
         KeyPair::single(0x63),                    // Numpad3
         KeyPair::single(0xDE),                    // Quote
+        KeyPair::single(b'3' as i32),
         KeyPair::combo(VK_MENU, 0x21),            // Alt+PageUp
         KeyPair::combo(VK_CONTROL, 0xBB),         // Ctrl+Plus
         KeyPair::NONE,
@@ -1489,11 +1758,63 @@ pub fn choice_options_for(action: Action) -> &'static [KeyPair] {
     const ERECT_DOWN: &[KeyPair] = &[
         KeyPair::single(0x61),                    // Numpad1
         KeyPair::single(0xBA),                    // Semicolon
+        KeyPair::single(b'1' as i32),
         KeyPair::combo(VK_MENU, 0x22),            // Alt+PageDown
         KeyPair::combo(VK_CONTROL, 0xBD),         // Ctrl+Minus
         KeyPair::NONE,
     ];
-    const NONE_ONLY: &[KeyPair] = &[KeyPair::NONE];
+    // Fork: each with its Numpad key, the one of the TKL preset and others without a Numpad.
+    const fn k(c: u8) -> KeyPair {
+        KeyPair::single(c as i32)
+    }
+    const fn alt(vk: i32) -> KeyPair {
+        KeyPair::combo(VK_MENU, vk)
+    }
+    const NUDGE_TARGET: &[KeyPair] = &[KeyPair::single(0x60), KeyPair::single(0xDC), k(b'0'), k(b'G'), KeyPair::single(0x09), KeyPair::single(VK_MBUTTON), KeyPair::NONE];
+    const NUDGE_LEFT: &[KeyPair] = &[KeyPair::single(0x64), KeyPair::single(0x25), k(b'4'), alt(0x25), KeyPair::NONE];
+    const NUDGE_RIGHT: &[KeyPair] = &[KeyPair::single(0x66), KeyPair::single(0x27), k(b'6'), alt(0x27), KeyPair::NONE];
+    const NUDGE_FORWARD: &[KeyPair] = &[KeyPair::single(0x68), KeyPair::single(0x26), k(b'8'), alt(0x26), KeyPair::NONE];
+    const NUDGE_BACK: &[KeyPair] = &[KeyPair::single(0x62), KeyPair::single(0x28), k(b'2'), alt(0x28), KeyPair::NONE];
+    const NUDGE_DOWN: &[KeyPair] = &[KeyPair::single(0x67), KeyPair::single(0x23), k(b'7'), KeyPair::single(0x22), alt(0x22), KeyPair::NONE];
+    const NUDGE_UP: &[KeyPair] = &[KeyPair::single(0x69), KeyPair::single(0x24), k(b'9'), KeyPair::single(0x21), alt(0x21), KeyPair::NONE];
+    const NUDGE_ROT_LEFT: &[KeyPair] = &[KeyPair::single(0x6F), KeyPair::single(0xBC), k(b'Z'), alt(b'Z' as i32), KeyPair::NONE];
+    const NUDGE_ROT_RIGHT: &[KeyPair] = &[KeyPair::single(0x6A), KeyPair::single(0xBE), k(b'X'), alt(b'C' as i32), KeyPair::NONE];
+    const CAM_YAW_LEFT: &[KeyPair] = &[k(b'J'), k(b'A'), KeyPair::single(0x25), KeyPair::NONE];
+    const CAM_YAW_RIGHT: &[KeyPair] = &[k(b'L'), k(b'D'), KeyPair::single(0x27), KeyPair::NONE];
+    const CAM_PITCH_UP: &[KeyPair] = &[k(b'I'), k(b'W'), KeyPair::single(0x26), KeyPair::NONE];
+    const CAM_PITCH_DOWN: &[KeyPair] = &[k(b'K'), k(b'S'), KeyPair::single(0x28), KeyPair::NONE];
+    const CAM_ZOOM_IN: &[KeyPair] = &[k(b'O'), k(b'R'), KeyPair::single(0x21), KeyPair::NONE];
+    const CAM_ZOOM_OUT: &[KeyPair] = &[k(b'P'), k(b'F'), KeyPair::single(0x22), KeyPair::NONE];
+    const FOLD_PANEL: &[KeyPair] = &[
+        KeyPair::single(0x6E),                    // NumpadDec
+        k(b'N'),
+        k(b'B'),
+        k(b'H'),
+        k(b'Y'),
+        KeyPair::combo(VK_MENU, b'H' as i32),     // Alt+H
+        KeyPair::single(0x7A),                    // F11
+        KeyPair::single(0x7B),                    // F12
+        KeyPair::NONE,
+    ];
+    // Single keys the game has an icon for (`row_options` leaves out those that have none now). Not the
+    // aim and fire buttons, nor F, R and Space, that the game's own options on a focused person may use.
+    const FOCUS: &[KeyPair] = &[
+        k(b'E'),
+        KeyPair::single(VK_SHIFT),
+        k(b'Q'),
+        k(b'C'),
+        k(b'V'),
+        KeyPair::single(0x09),                    // Tab
+        KeyPair::single(VK_CONTROL),
+    ];
+    const FOCUS_OTHER: &[KeyPair] = &[
+        FOCUS_SECOND,
+        k(b'V'),
+        KeyPair::single(VK_CONTROL),
+        KeyPair::single(0x09),                    // Tab
+        k(b'E'),
+        KeyPair::single(VK_SHIFT),
+    ];
 
     match action {
         Action::SpendTime => SPEND_TIME,
@@ -1513,37 +1834,74 @@ pub fn choice_options_for(action: Action) -> &'static [KeyPair] {
         Action::NudgeReset => NUDGE_RESET,
         Action::ErectUp => ERECT_UP,
         Action::ErectDown => ERECT_DOWN,
-        _ => NONE_ONLY,
+        Action::NudgeTarget => NUDGE_TARGET,
+        Action::NudgeLeft => NUDGE_LEFT,
+        Action::NudgeRight => NUDGE_RIGHT,
+        Action::NudgeForward => NUDGE_FORWARD,
+        Action::NudgeBack => NUDGE_BACK,
+        Action::NudgeDown => NUDGE_DOWN,
+        Action::NudgeUp => NUDGE_UP,
+        Action::NudgeRotLeft => NUDGE_ROT_LEFT,
+        Action::NudgeRotRight => NUDGE_ROT_RIGHT,
+        Action::CamYawLeft => CAM_YAW_LEFT,
+        Action::CamYawRight => CAM_YAW_RIGHT,
+        Action::CamPitchUp => CAM_PITCH_UP,
+        Action::CamPitchDown => CAM_PITCH_DOWN,
+        Action::CamZoomIn => CAM_ZOOM_IN,
+        Action::CamZoomOut => CAM_ZOOM_OUT,
+        Action::FoldPanel => FOLD_PANEL,
+        Action::FocusUse | Action::FocusHome => FOCUS,
+        Action::FocusSecond => FOCUS_OTHER,
     }
+}
+
+/// Fork: what the row of `action` offers now: the listed keys, then the ones he had in the file and has.
+/// A key that another action of the mod uses at the same time is not offered.
+fn row_options(action: Action) -> (Bindings, Vec<KeyPair>) {
+    let binds = current();
+    let cur = binds.get(action);
+    let (start, icon_map) = state().lock().map_or((None, KbmIconMap::vodka_default()), |g| (g.start.map(|k| k[action.idx()]), g.icon_map));
+    let needs_icon = matches!(action, Action::FocusUse | Action::FocusSecond | Action::FocusHome);
+    let free = |kp: KeyPair| {
+        kp == cur || (binds.taken_by(action, kp).is_none() && (!needs_icon || icon_map.chord_to_icon_pad(kp).is_some()))
+    };
+    let mut opts: Vec<KeyPair> = choice_options_for(action).iter().copied().filter(|&kp| free(kp)).collect();
+    for kp in [start.filter(|&kp| free(kp)), Some(cur)].into_iter().flatten() {
+        if !opts.contains(&kp) {
+            opts.push(kp);
+        }
+    }
+    (binds, opts)
 }
 
 pub fn choice_values(action: Action) -> Vec<String> {
-    let opts = choice_options_for(action);
-    let cur = current().get(action);
+    let (binds, opts) = row_options(action);
     let is_prompt_action = matches!(action, Action::SpendTime | Action::SendHome);
-    let fmt = |kp: KeyPair| {
-        if is_prompt_action && kp == KeyPair::NONE {
-            "Game Prompt (Default)".to_owned()
-        } else {
-            kp.format_ini()
-        }
-    };
-    let mut vals: Vec<String> = opts.iter().map(|&kp| fmt(kp)).collect();
-    if !opts.contains(&cur) {
-        vals.push(format!("Custom ({})", cur.format_ini()));
-    }
-    vals
+    opts.into_iter()
+        .map(|kp| {
+            let name = if is_prompt_action && kp == KeyPair::NONE {
+                "Game Prompt (Default)".to_owned()
+            } else if choice_options_for(action).contains(&kp) {
+                kp.format_ini()
+            } else {
+                format!("Custom ({})", kp.format_ini())
+            };
+            // Only the key it has now can be a shared one: put by hand in the file.
+            match binds.taken_by(action, kp) {
+                Some(other) => format!("{name} - ALSO {}", other.title()),
+                None => name,
+            }
+        })
+        .collect()
 }
 
 pub fn choice_get(action: Action) -> usize {
-    let opts = choice_options_for(action);
-    let cur = current().get(action);
-    opts.iter().position(|&kp| kp == cur).unwrap_or(opts.len())
+    let (binds, opts) = row_options(action);
+    opts.iter().position(|&kp| kp == binds.get(action)).unwrap_or(0)
 }
 
 pub fn choice_set(action: Action, idx: usize) {
-    let opts = choice_options_for(action);
-    if let Some(&kp) = opts.get(idx) {
+    if let Some(&kp) = row_options(action).1.get(idx) {
         set_action_keys(action, kp);
     }
 }
@@ -1672,6 +2030,16 @@ pub fn pad_choice_options_for(action: PadAction) -> &'static [PadBind] {
         PadBind::NONE,
     ];
     const NONE_ONLY: &[PadBind] = &[PadBind::NONE];
+    // Not X and B, which are the game's Greet and Antagonize, nor Y, the shoulders and the triggers.
+    const FOCUS_ROW: &[PadBind] = &[
+        PadBind::single(BTN_DPAD_RIGHT),
+        PadBind::single(BTN_RTHUMB),
+        PadBind::single(BTN_A),
+        PadBind::single(BTN_DPAD_LEFT),
+        PadBind::single(BTN_DPAD_UP),
+        PadBind::single(BTN_DPAD_DOWN),
+        PadBind::single(BTN_LTHUMB),
+    ];
 
     match action {
         PadAction::SpendTime => SPEND_TIME,
@@ -1688,6 +2056,7 @@ pub fn pad_choice_options_for(action: PadAction) -> &'static [PadBind] {
         PadAction::NextPack => NEXT_PACK,
         PadAction::PrevPack => PREV_PACK,
         PadAction::MoveMod => MOVE_MOD,
+        PadAction::FocusUse | PadAction::FocusSecond | PadAction::FocusHome => FOCUS_ROW,
         _ => NONE_ONLY,
     }
 }
@@ -1719,8 +2088,39 @@ pub fn pad_choice_get(action: PadAction) -> usize {
 pub fn pad_choice_set(action: PadAction, idx: usize) {
     let opts = pad_choice_options_for(action);
     if let Some(&pb) = opts.get(idx) {
+        // Fork: a focus row that gets another one's button gives its own for it.
+        if PadAction::FOCUS.contains(&action) {
+            let b = current();
+            if let Some(other) = PadAction::FOCUS.into_iter().find(|&o| o != action && b.get_pad(o) == pb) {
+                set_pad_bind(other, b.get_pad(action));
+            }
+        }
         set_pad_bind(action, pb);
     }
+}
+
+/// Fork: the usual buttons of the focus rows, the ones the game sees when E, C and Shift are pressed.
+const PAD_FOCUS: [u32; 3] = [gamepad::BTN_DPAD_RIGHT, gamepad::BTN_RTHUMB, gamepad::BTN_A];
+
+/// Fork: the pad buttons of the focus rows. The usual three if the file has one that cannot be, or the same twice.
+pub fn focus_pad_buttons() -> [u32; 3] {
+    let b = current();
+    let binds = PadAction::FOCUS.map(|a| b.get_pad(a));
+    let ok = binds.iter().all(|p| pad_choice_options_for(PadAction::FocusUse).contains(p))
+        && binds[0] != binds[1]
+        && binds[0] != binds[2]
+        && binds[1] != binds[2];
+    if ok {
+        return binds.map(|p| p.button);
+    }
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            "intimacy: pad_focus_use, pad_focus_second and pad_focus_send_home ({}) are not three different buttons the rows can have; using the usual ones (the file is not changed)",
+            binds.map(|p| p.format_ini()).join(", ")
+        );
+    }
+    PAD_FOCUS
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2001,6 +2401,138 @@ mod tests {
         // PlayStation aliases parse cleanly too.
         assert_eq!(PadBind::parse_ini("L1+Triangle"), Some(PadBind::combo(gamepad::BTN_LB, gamepad::BTN_Y)));
         assert_eq!(PadBind::parse_ini("R2+Circle"), Some(PadBind::combo(gamepad::BTN_RT, gamepad::BTN_B)));
+    }
+
+    /// The file is only touched where something changed, and says the same when read again.
+    #[test]
+    fn a_save_changes_only_what_changed() {
+        let old = "; mis teclas\r\n\r\npreset = vodka_safe\r\nquick_start = F8\r\nQuick_Start =  F12 \r\nopen_modal=F11\r\n; end_scene = F1\r\notra.cosa = 7\r\nfold_panel = ???";
+        let (b, base) = Bindings::parse_file(old);
+        assert_eq!(b.get(Action::QuickStart), KeyPair::single(0x7B));
+        assert_eq!(b.get(Action::FoldPanel), KeyPair::single(0x6E));
+        assert_eq!(updated_ini(old.as_bytes(), &b, base), old.as_bytes(), "nothing to write");
+        let mut want = b.clone();
+        want.keys[Action::QuickStart.idx()] = KeyPair::single(0x74);
+        want.keys[Action::EndScene.idx()] = KeyPair::single(0x2E);
+        want.keys[Action::FoldPanel.idx()] = KeyPair::single(b'N' as i32);
+        want.pad[PadAction::EndScene.idx()] = PadBind::combo(gamepad::BTN_LB, gamepad::BTN_BACK);
+        let new = String::from_utf8(updated_ini(old.as_bytes(), &want, base)).unwrap();
+        let expect = old.replace("  F12 ", "  F5 ").replace("???", "N\r\nend_scene = Delete\r\npad_end_scene = LB+Back\r\n");
+        assert_eq!(new, expect);
+        assert_eq!(Bindings::parse_ini(&new).keys, want.keys);
+
+        // Any set of keys, over any file, from any base.
+        let presets = [Preset::Default, Preset::Tkl, Preset::VodkaSafe, Preset::VodkaTkl];
+        for from in presets {
+            for to in presets {
+                for swap in [false, true] {
+                    for file in [old.to_owned(), String::new(), Bindings::for_preset(from).to_ini()] {
+                        let mut want = Bindings::for_preset(to);
+                        want.pad = Bindings::pad_defaults(swap);
+                        want.controller_swap_modifiers = swap;
+                        let text = updated_ini(file.as_bytes(), &want, Base { preset: to, swap });
+                        assert_eq!(Bindings::parse_ini(&String::from_utf8(text).unwrap()), want, "{from:?} {to:?}");
+                    }
+                }
+            }
+        }
+        // Text in another encoding stays, byte for byte.
+        let odd = b"; ni\xF1o\r\npreset = tkl\r\n";
+        let mut want = Bindings::for_preset(Preset::Tkl);
+        want.keys[Action::CycleCamera.idx()] = KeyPair::NONE;
+        assert_eq!(updated_ini(odd, &want, Base { preset: Preset::Tkl, swap: false }), b"; ni\xF1o\r\npreset = tkl\r\ncycle_camera = None\r\n");
+    }
+
+    /// Fork 12: files of before have none of the three lines and stay as they are.
+    #[test]
+    fn the_focus_rows_have_pad_buttons_of_their_own() {
+        for swap in [false, true] {
+            let pad = Bindings::pad_defaults(swap);
+            assert_eq!(PadAction::FOCUS.map(|a| pad[a.idx()]), PAD_FOCUS.map(PadBind::single));
+        }
+        let old = "preset = vodka_safe\r\npad_end_scene = LB+B\r\n";
+        let (b, base) = Bindings::parse_file(old);
+        assert_eq!(b.detect_pad_preset(), "standard");
+        assert_eq!(updated_ini(old.as_bytes(), &b, base), old.as_bytes());
+        let (b, _) = Bindings::parse_file("pad_focus_use = DpadLeft\npad_focus_send_home = L3\n");
+        assert_eq!(PadAction::FOCUS.map(|a| b.get_pad(a).button), [gamepad::BTN_DPAD_LEFT, gamepad::BTN_RTHUMB, gamepad::BTN_LTHUMB]);
+        for a in PadAction::FOCUS {
+            let options = pad_choice_options_for(a);
+            for usual in PAD_FOCUS {
+                assert!(options.contains(&PadBind::single(usual)));
+            }
+            // Greet, Antagonize, getting in, cover, the wheel, the triggers.
+            use gamepad::{BTN_B, BTN_LB, BTN_LT, BTN_RB, BTN_RT, BTN_X, BTN_Y};
+            for no in [BTN_X, BTN_B, BTN_Y, BTN_RB, BTN_LB, BTN_LT, BTN_RT] {
+                assert!(!options.iter().any(|o| o.button == no || o.modifier != 0));
+            }
+        }
+    }
+
+    #[test]
+    fn no_preset_has_a_key_twice() {
+        for p in [Preset::Default, Preset::Tkl, Preset::VodkaSafe, Preset::VodkaTkl] {
+            let b = Bindings::for_preset(p);
+            for &a in Action::ALL {
+                assert_eq!(b.taken_by(a, b.get(a)), None, "{p:?} {a:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn keys_clash_only_when_read_together() {
+        let b = Bindings::for_preset(Preset::VodkaSafe);
+        let one = |c: u8| KeyPair::single(c as i32);
+        assert_eq!(b.taken_by(Action::NextPack, KeyPair::dual(0x7A, 0x08)), Some(Action::EndScene));
+        assert_eq!(b.taken_by(Action::QuickStart, KeyPair::single(0x08)), None, "one in a scene, one out of it");
+        assert_eq!(b.taken_by(Action::NextPack, KeyPair::combo(VK_MENU, 0x08)), None, "Alt keeps them apart");
+        assert_eq!(b.taken_by(Action::NextPack, KeyPair::combo(VK_MENU, b'I' as i32)), Some(Action::CamPitchUp), "not for a held key");
+        assert_eq!(b.taken_by(Action::FocusHome, one(b'E')), Some(Action::FocusUse));
+        assert_eq!(b.taken_by(Action::SpendTime, one(b'E')), None);
+        assert_eq!(b.taken_by(Action::NextPack, KeyPair::NONE), None);
+    }
+
+    /// On the focused person: one key each, with an icon, and never the same. The file is not corrected.
+    #[test]
+    fn keys_that_cannot_work_are_replaced_in_memory() {
+        let map = KbmIconMap::vodka_default();
+        let e = KeyPair::single(b'E' as i32);
+        let shift = KeyPair::single(VK_SHIFT);
+        let q = KeyPair::single(b'Q' as i32);
+        let (c, v) = (KeyPair::single(b'C' as i32), KeyPair::single(b'V' as i32));
+        for (text, second) in [
+            ("", c),
+            ("focus_use = C\n", v),
+            ("focus_send_home = C\n", v),
+            ("focus_use = C\nfocus_send_home = V\n", KeyPair::single(VK_CONTROL)),
+            ("focus_second = E\n", c),
+            ("focus_second = F5\n", c),
+            ("focus_second = Shift+C\n", c),
+            ("focus_second = V\n", v),
+            ("focus_second = Shift\nfocus_send_home = Ctrl\n", shift),
+        ] {
+            let mut b = Bindings::parse_ini(text);
+            sanitize(&mut b, &map);
+            assert_eq!(b.get(Action::FocusSecond), second, "{text}");
+        }
+        for (text, keys) in [
+            ("", [e, shift]),
+            ("focus_use = Q\nfocus_send_home = Ctrl\n", [q, KeyPair::single(VK_CONTROL)]),
+            ("focus_use = Shift\nfocus_send_home = E\n", [shift, e]),
+            ("focus_use = F5\nfocus_send_home = Ctrl+E\n", [e, shift]),
+            ("focus_use = None\nfocus_send_home = Q, C\n", [e, shift]),
+            ("focus_use = Q\nfocus_send_home = Q\n", [e, shift]),
+            ("focus_use = Shift\n", [e, shift]),
+            ("focus_send_home = E\n", [e, shift]),
+        ] {
+            let mut b = Bindings::parse_ini(text);
+            let said = [b.get(Action::FocusUse), b.get(Action::FocusHome)];
+            let left_out = sanitize(&mut b, &map);
+            assert_eq!([b.get(Action::FocusUse), b.get(Action::FocusHome)], keys, "{text}");
+            for (a, kp) in left_out.into_iter().filter(|l| l.0 != Action::FocusSecond) {
+                assert_eq!(kp, said[usize::from(a == Action::FocusHome)]);
+            }
+        }
     }
 
     #[test]

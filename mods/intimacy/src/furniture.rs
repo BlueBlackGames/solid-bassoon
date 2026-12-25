@@ -2067,6 +2067,16 @@ pub fn active_targets() -> Option<(FurnitureTarget, Option<FurnitureTarget>)> {
         .and_then(|s| s.active_primary.map(|p| (p, s.active_secondary)))
 }
 
+/// Tests: what the scan found, until it is changed here.
+#[cfg(test)]
+pub fn sim_active(targets: Option<(FurnitureTarget, Option<FurnitureTarget>)>) {
+    LAST_SCAN_MS.store(u64::MAX, Ordering::Relaxed);
+    HAS_ACTIVE_TARGET.store(targets.is_some(), Ordering::Release);
+    let mut st = STATE.lock().unwrap();
+    st.active_primary = targets.map(|t| t.0);
+    st.active_secondary = targets.and_then(|t| t.1);
+}
+
 /// Clears active nearby targets (e.g. when companion is dismissed or scene starts).
 pub fn clear_active_target() {
     HAS_ACTIVE_TARGET.store(false, Ordering::Release);

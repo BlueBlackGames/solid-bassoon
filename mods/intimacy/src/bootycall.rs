@@ -783,6 +783,8 @@ struct BootycallState {
     pending_start: bool,
     pending_adopt: Option<(usize, &'static str, bool)>,
     adopted_world_ped: bool,
+    /// Fork: a woman met on the street, moved with direct tasks instead of the player group.
+    street: Option<crate::street_follow::Follow>,
     pending_dismiss: bool,
     pending_abort: bool,
     pending_enter_scene: bool,
@@ -834,6 +836,7 @@ impl BootycallState {
             pending_start: false,
             pending_adopt: None,
             adopted_world_ped: false,
+            street: None,
             pending_dismiss: false,
             pending_abort: false,
             pending_enter_scene: false,
@@ -1027,7 +1030,9 @@ pub fn crib_prompts_visible() -> bool {
 
 #[inline]
 pub fn furniture_prompt_visible() -> bool {
-    current_actions_allowed() && FURNITURE_PROMPT_VISIBLE.load(Ordering::Acquire)
+    current_actions_allowed()
+        && FURNITURE_PROMPT_VISIBLE.load(Ordering::Acquire)
+        && !crate::focus::replaces_place_prompts()
 }
 
 /// Lock-free check for whether the currently active companion is a paying Lucia incall client.
@@ -1183,6 +1188,9 @@ pub fn active_companion_name() -> &'static str {
 
 /// Queues summoning any companion (`CompanionSpec::mandy()` or a Fappages stripper).
 pub fn request_start_companion(spec: CompanionSpec) {
+    if !crate::adult::model_key_ok(spec.model_key, "phone date") {
+        return;
+    }
     if let Ok(mut st) = STATE.lock() {
         st.pending_spec = Some(spec);
         st.pending_start = true;
@@ -1203,7 +1211,7 @@ pub fn request_start_companion(spec: CompanionSpec) {
 /// Vice City club or on the street) straight into VISF's native companion follow / car-ride /
 /// 15-safehouse / intimacy pipeline without respawning her.
 pub fn request_adopt_live_companion(ped: usize, display_name: &'static str, is_club: bool) {
-    if ped == 0 {
+    if ped == 0 || !crate::adult::ok(ped, "companion") {
         return;
     }
     if let Ok(mut st) = STATE.lock() {
@@ -1304,6 +1312,154 @@ pub fn request_abort() {
             HAS_SCRIPT_WORK.store(true, Ordering::Release);
         }
     }
+}
+
+/// Fork: the "Spend Time" path, from its own prompt or from the options on focus.
+pub fn spend_time_with(ped: usize) {
+    crate::furniture::clear_pending_scene();
+    if ACTIVE_PAYING_CLIENT.load(Ordering::Acquire) && ACTIVE_MANDY_PED.load(Ordering::Acquire) != 0 {
+        if let Ok(st) = STATE.lock() {
+            if st.active_spec.is_paying_client {
+                let name = st.active_spec.display_name;
+                let rate = st.active_spec.rate_usd;
+                let paid_base = st.client_paid_base;
+                drop(st);
+                crate::native_ui::open_incall_standing_modal(name, rate, paid_base, 250);
+                tracing::info!(
+                    "intimacy/bootycall: player selected 'Spend Time With {name}' (paying client) -> opening Incall Standing Show modal"
+                );
+                return;
+            }
+        }
+    }
+    let Some(person) = crate::adult::pin(ped, "companion dialog") else {
+        return;
+    };
+    let (name, is_mandy, is_male) = resolve_prompt_partner();
+    if crate::native_ui::modal_names() && !is_mandy {
+        crate::native_ui::open_partner_modal(person, Some(name), is_male, false);
+    } else {
+        crate::native_ui::open_companion_crib_choice_modal(person, name, is_mandy, is_male);
+    }
+    tracing::info!("intimacy/bootycall: player selected 'Spend Time With {name}' -> opening native modal");
+}
+
+/// Fork: `spend_time_with`, but at `site`, which the player has just been told.
+pub fn spend_time_at(ped: usize, site: Option<crate::furniture::FurnitureTarget>) {
+    spend_time_with(ped);
+    if let Some(site) = site.filter(|_| crate::native_ui::is_modal_open()) {
+        crate::furniture::arm_pending_scene(site);
+    }
+}
+
+/// Fork: what the partner box calls "keep the outfit" for whoever is with him. `Some(None)` for a paying client, who
+/// has other options. `None` when the state is in use.
+pub fn try_outfit_row() -> Option<Option<&'static str>> {
+    let st = STATE.try_lock().ok()?;
+    let companion = ACTIVE_MANDY_PED.load(Ordering::Acquire) != 0;
+    if companion && st.active_spec.is_paying_client {
+        return Some(None);
+    }
+    let male = if companion { st.active_spec.is_male() } else { LIVE_PARTNER_IS_MALE.load(Ordering::Acquire) };
+    Some(Some(if male {
+        "Have Sex (Keep Outfits)"
+    } else if companion && st.active_spec.is_mandy_bootycall {
+        "Have Sex (Her Bikini)"
+    } else {
+        "Have Sex (Her Outfit)"
+    }))
+}
+
+#[cfg(test)]
+pub fn sim_paying() {
+    STATE.lock().unwrap().active_spec.is_paying_client = true;
+    ACTIVE_PAYING_CLIENT.store(true, Ordering::Release);
+}
+
+/// Fork: the place beside him that has a prompt of its own, the first one if there are two. The same scan, with the
+/// same switches.
+pub fn place_beside_him() -> Option<crate::furniture::FurnitureTarget> {
+    places_beside_him().map(|t| t.0)
+}
+
+/// Both of them.
+pub fn places_beside_him() -> Option<(crate::furniture::FurnitureTarget, Option<crate::furniture::FurnitureTarget>)> {
+    if !current_actions_allowed() {
+        return None;
+    }
+    crate::furniture::active_targets()
+}
+
+/// Fork: the partner box's answer without the box. It goes the same way, so `person` is asked about again there.
+pub fn spend_time_as(person: crate::adult::Person, nude: bool, site: Option<crate::furniture::FurnitureTarget>) {
+    crate::furniture::clear_pending_scene();
+    if let Some(site) = site {
+        crate::furniture::arm_pending_scene(site);
+    }
+    crate::native_ui::answer_partner(person, nude);
+}
+
+/// Fork: the "Send Home" path, from its own prompt or from the options on focus.
+pub fn send_companion_home() {
+    CRIB_PROMPTS_VISIBLE.store(false, Ordering::Release);
+    DISMISS_PROMPT_VISIBLE.store(false, Ordering::Release);
+    FURNITURE_PROMPT_VISIBLE.store(false, Ordering::Release);
+    crate::furniture::clear_pending_scene();
+    if let Ok(mut st) = STATE.lock() {
+        st.pending_dismiss = true;
+        HAS_SCRIPT_WORK.store(true, Ordering::Release);
+        tracing::info!(
+            "intimacy/bootycall: player selected 'Send {} Home'",
+            st.active_spec.display_name
+        );
+    }
+}
+
+/// Fork: who a prompt or a dialog is about: `(name, is Mandy, is male)`.
+fn resolve_prompt_partner() -> (&'static str, bool, bool) {
+    if ACTIVE_MANDY_PED.load(Ordering::Acquire) != 0 {
+        STATE
+            .lock()
+            .map(|s| (s.active_spec.display_name, s.active_spec.is_mandy_bootycall, s.active_spec.is_male()))
+            .unwrap_or(("Mandy", true, false))
+    } else if LIVE_PARTNER_PED.load(Ordering::Acquire) != 0 {
+        if LIVE_PARTNER_IS_MALE.load(Ordering::Acquire) {
+            ("Jason", false, true)
+        } else {
+            ("Lucia", false, false)
+        }
+    } else {
+        ("Mandy", true, false)
+    }
+}
+
+/// Fork: the name of `ped` if she is the companion walking with the player.
+pub fn following_companion_name(ped: usize) -> Option<&'static str> {
+    if active_companion_ped() != Some(ped) {
+        return None;
+    }
+    let st = STATE.lock().ok()?;
+    matches!(st.phase, Phase::Following { .. }).then_some(st.active_spec.display_name)
+}
+
+/// The same, for the script thread, which must not wait: `None` when the state is in use.
+pub fn try_following_companion_name(ped: usize) -> Option<Option<&'static str>> {
+    if active_companion_ped() != Some(ped) {
+        return Some(None);
+    }
+    let st = STATE.try_lock().ok()?;
+    Some(matches!(st.phase, Phase::Following { .. }).then_some(st.active_spec.display_name))
+}
+
+/// Fork: the name of `ped` if it is the other protagonist, close by in free roam.
+pub fn nearby_partner_name(ped: usize) -> Option<&'static str> {
+    (partner_prompts_enabled() && active_companion_ped().is_none() && live_partner_protag_ped() == Some(ped))
+        .then(|| if LIVE_PARTNER_IS_MALE.load(Ordering::Acquire) { "Jason" } else { "Lucia" })
+}
+
+/// Fork: has the prompts decided again after a switch changed.
+pub fn refresh_prompts() {
+    HAS_SCRIPT_WORK.store(true, Ordering::Release);
 }
 
 /// Frame-tick entry (called from `lib.rs::tick_frame`).
@@ -1448,6 +1604,7 @@ pub fn tick_frame(
                                         && d <= LIVE_PARTNER_PROMPT_DIST_M
                                         && dz <= 2.2))
                                     && d < best_d
+                                    && crate::adult::ok(ped, "partner nearby")
                                 {
                                     best_d = d;
                                     found_ped = ped;
@@ -1477,23 +1634,6 @@ pub fn tick_frame(
     let ui_free = !crate::is_scene_active()
         && !crate::native_ui::is_modal_open()
         && !crate::rva::is_cellphone_active();
-
-    let resolve_prompt_partner = || -> (&'static str, bool, bool) {
-        if ACTIVE_MANDY_PED.load(Ordering::Acquire) != 0 {
-            STATE
-                .lock()
-                .map(|s| (s.active_spec.display_name, s.active_spec.is_mandy_bootycall, s.active_spec.is_male()))
-                .unwrap_or(("Mandy", true, false))
-        } else if LIVE_PARTNER_PED.load(Ordering::Acquire) != 0 {
-            if LIVE_PARTNER_IS_MALE.load(Ordering::Acquire) {
-                ("Jason", false, true)
-            } else {
-                ("Lucia", false, false)
-            }
-        } else {
-            ("Mandy", true, false)
-        }
-    };
 
     // 2a. Handle context-specific native furniture / public wall / car sex prompts
     if ui_free && furniture_prompt_visible() && (furn_primary || furn_secondary) {
@@ -1529,9 +1669,12 @@ pub fn tick_frame(
                         }
                     }
                 }
+                let Some(person) = active_scene_partner_ped().and_then(|p| crate::adult::pin(p, "furniture dialog")) else {
+                    return;
+                };
                 crate::furniture::arm_pending_scene(target);
                 let (name, is_mandy, is_male) = resolve_prompt_partner();
-                crate::native_ui::open_companion_crib_choice_modal(name, is_mandy, is_male);
+                crate::native_ui::open_companion_crib_choice_modal(person, name, is_mandy, is_male);
                 tracing::info!(
                     "intimacy/bootycall: player selected 'Use {} with {name}' (anchor_type='{}', key={:#018x}, anchor=({:.2},{:.2},{:.2}), yaw={:.2}) -> opening native modal",
                     target.kind.prompt_noun(),
@@ -1552,38 +1695,11 @@ pub fn tick_frame(
         if primary_pressed && current_actions_allowed() && CRIB_PROMPTS_VISIBLE.load(Ordering::Acquire) {
             CRIB_PROMPTS_VISIBLE.store(false, Ordering::Release);
             DISMISS_PROMPT_VISIBLE.store(false, Ordering::Release);
-            crate::furniture::clear_pending_scene();
-            if ACTIVE_PAYING_CLIENT.load(Ordering::Acquire) && ACTIVE_MANDY_PED.load(Ordering::Acquire) != 0 {
-                if let Ok(st) = STATE.lock() {
-                    if st.active_spec.is_paying_client {
-                        let name = st.active_spec.display_name;
-                        let rate = st.active_spec.rate_usd;
-                        let paid_base = st.client_paid_base;
-                        drop(st);
-                        crate::native_ui::open_incall_standing_modal(name, rate, paid_base, 250);
-                        tracing::info!(
-                            "intimacy/bootycall: player selected 'Spend Time With {name}' (paying client) -> opening Incall Standing Show modal"
-                        );
-                        return;
-                    }
-                }
+            if let Some(ped) = active_scene_partner_ped() {
+                spend_time_with(ped);
             }
-            let (name, is_mandy, is_male) = resolve_prompt_partner();
-            crate::native_ui::open_companion_crib_choice_modal(name, is_mandy, is_male);
-            tracing::info!("intimacy/bootycall: player selected 'Spend Time With {name}' -> opening native modal");
         } else if secondary_pressed && DISMISS_PROMPT_VISIBLE.load(Ordering::Acquire) {
-            CRIB_PROMPTS_VISIBLE.store(false, Ordering::Release);
-            DISMISS_PROMPT_VISIBLE.store(false, Ordering::Release);
-            FURNITURE_PROMPT_VISIBLE.store(false, Ordering::Release);
-            crate::furniture::clear_pending_scene();
-            if let Ok(mut st) = STATE.lock() {
-                st.pending_dismiss = true;
-                HAS_SCRIPT_WORK.store(true, Ordering::Release);
-                tracing::info!(
-                    "intimacy/bootycall: player selected 'Send {} Home'",
-                    st.active_spec.display_name
-                );
-            }
+            send_companion_home();
         }
     } else if ui_free && dismiss_hotkey && ACTIVE_MANDY_PED.load(Ordering::Acquire) != 0 {
         if let Ok(mut st) = STATE.lock() {
@@ -1668,6 +1784,25 @@ pub(crate) unsafe fn resolve_player_group_locked(player: usize) -> (Option<Group
         return (Some(gid), false);
     }
     (cached_player_group(), true)
+}
+
+/// Fork: puts the companion back to following after something moved or stopped her. A street companion
+/// with direct tasks stays out of the player group and gets a fresh order on the next pump.
+unsafe fn regroup_locked(
+    st: &mut BootycallState,
+    player: usize,
+    ped: usize,
+    context: &str,
+) -> (Option<GroupId16>, u32) {
+    let Some(street) = st.street.as_mut() else {
+        return unsafe { join_player_group_locked(player, ped, context) };
+    };
+    *street = crate::street_follow::Follow::new();
+    let (rel_before, rel_after, block_ok) = unsafe { configure_companion_ped_locked(ped, true) };
+    tracing::info!(
+        "intimacy/bootycall: {context}: direct follow for ped={ped:#x} rel=0x{rel_before:08X}->0x{rel_after:08X} block_ev={block_ok}"
+    );
+    (None, rel_before)
 }
 
 unsafe fn join_player_group_locked(player: usize, mandy: usize, context: &str) -> (Option<GroupId16>, u32) {
@@ -1835,8 +1970,10 @@ unsafe fn cleanup_all_locked(st: &mut BootycallState, destroy_ped: bool, reason:
                 }
             }
         }
-        Phase::Dismissing { mandy, mandy_handle, .. } => {
+        Phase::Dismissing { mandy, mandy_handle, wandering, .. } => {
             if is_tracked_companion(mandy, mandy_handle, model_key) {
+                // Fork: already on her way, she keeps the walk she has.
+                let walks_on = st.street.is_some() && wandering;
                 let orig_rel = lookup_recruited_orig_rel(&st.recruited_history, mandy, mandy_handle);
                 unsafe {
                     leave_player_group_locked(
@@ -1845,7 +1982,7 @@ unsafe fn cleanup_all_locked(st: &mut BootycallState, destroy_ped: bool, reason:
                         model_key,
                         None,
                         Some(orig_rel),
-                        true,
+                        !walks_on,
                         "cleanup_dismissing",
                     );
                     if effective_destroy {
@@ -1853,7 +1990,7 @@ unsafe fn cleanup_all_locked(st: &mut BootycallState, destroy_ped: bool, reason:
                     } else if st.adopted_world_ped {
                         if let Some(veh) = ped_current_vehicle(mandy) {
                             let _ = task_leave_vehicle_locked(mandy, veh, 0);
-                        } else {
+                        } else if !walks_on {
                             let _ = task_wander_standard_locked(mandy, DEFAULT_NAVMESH_FINAL_HEADING, 0);
                         }
                     }
@@ -1882,6 +2019,7 @@ unsafe fn cleanup_all_locked(st: &mut BootycallState, destroy_ped: bool, reason:
     st.pending_start = false;
     st.pending_adopt = None;
     st.adopted_world_ped = false;
+    st.street = None;
     st.pending_dismiss = false;
     st.pending_abort = false;
     st.pending_enter_scene = false;
@@ -1933,6 +2071,7 @@ unsafe fn reset_state_for_world_teardown_locked(st: &mut BootycallState, reason:
     st.pending_start = false;
     st.pending_adopt = None;
     st.adopted_world_ped = false;
+    st.street = None;
     st.pending_dismiss = false;
     st.pending_abort = false;
     st.pending_enter_scene = false;
@@ -2154,14 +2293,19 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
         }
         let Some(player) = local_player_ped().filter(|&p| is_ped_live(p)) else {
             unsafe { reset_state_for_world_teardown_locked(&mut st, "no player on adopt") };
+            crate::flirt::announce_yes(false);
             return;
         };
         let Some(protag) = active_protagonist() else {
             unsafe { reset_state_for_world_teardown_locked(&mut st, "unknown protagonist on adopt") };
+            crate::flirt::announce_yes(false);
             return;
         };
-        if is_on_mission() || is_ped_dead_or_dying(player) || !is_ped_live(ped) || is_ped_dead_or_dying(ped) {
+        if is_on_mission() || is_ped_dead_or_dying(player) || !is_ped_live(ped)
+            || is_ped_dead_or_dying(ped) || !crate::adult::ok(ped, "companion")
+        {
             unsafe { cleanup_all_locked(&mut st, false, "ineligible state on adopt") };
+            crate::flirt::announce_yes(false);
             return;
         }
         let (Some(mandy_handle), Some(model_key), Some(mpos), Some(ppos)) = (
@@ -2171,6 +2315,7 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
             entity_world_pos(player),
         ) else {
             unsafe { cleanup_all_locked(&mut st, false, "missing handle/model/pos on adopt") };
+            crate::flirt::announce_yes(false);
             return;
         };
 
@@ -2197,6 +2342,7 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
         st.owner_protagonist = protag;
         st.active_spec = spec;
         st.adopted_world_ped = true;
+        st.street = crate::street_follow::enabled().then(crate::street_follow::Follow::new);
         st.paid = true;
         st.apt_exit_door = None;
         st.floor_mismatch_since_ms = 0;
@@ -2210,7 +2356,7 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
         unsafe {
             crate::rva::clear_ped_tasks_real_locked(ped);
         }
-        let (group, rel_before) = unsafe { join_player_group_locked(player, ped, "flirt_adopt") };
+        let (group, rel_before) = unsafe { regroup_locked(&mut st, player, ped, "flirt_adopt") };
         record_recruited_ped(&mut st.recruited_history, ped, rel_before);
         let blip_id = unsafe { create_native_blip_at_coords_locked(mpos, BLIP_STYLE_OBJECTIVE, BLIP_SPRITE_PARTNER, display_name) };
         let at_safe = is_in_any_safehouse_live(ppos);
@@ -2241,12 +2387,14 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
             "intimacy/bootycall: ADOPTED live world woman '{display_name}' (ped={ped:#x}, handle={mandy_handle:#x}, model={model_key:#018x}, is_club={is_club}, genitals={:#x}, blip={blip_id}, crib_blip={crib_blip_id})",
             profile.genitals
         );
+        crate::flirt::announce_yes(true);
     }
 
     // 1. Handle a new bootycall / Fappages companion invite starting!
     if st.pending_start {
         st.pending_start = false;
         st.adopted_world_ped = false;
+        st.street = None;
         let next_spec = st.pending_spec.take().unwrap_or_else(CompanionSpec::mandy);
         // Clean up any previous companion session first so we never leak blips or duplicate peds.
         if !matches!(st.phase, Phase::Idle) {
@@ -2291,7 +2439,10 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
             let mut existing_live: Option<(usize, u32, Vec3)> = None;
             let mut best_d = f32::MAX;
             for_each_live_ped(player, |ped, pos, _| {
-                if !is_ped_dead_or_dying(ped) && is_ped_model(ped, next_spec.model_key) {
+                if !is_ped_dead_or_dying(ped)
+                    && is_ped_model(ped, next_spec.model_key)
+                    && crate::adult::ok(ped, "companion")
+                {
                     if let Some(h) = entity_handle(ped) {
                         let d = ppos.dist(pos);
                         if d < best_d {
@@ -2319,6 +2470,7 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
                 ACTIVE_MANDY_PED.store(ped, Ordering::Release);
                 ACTIVE_MANDY_HANDLE.store(mandy_handle, Ordering::Release);
                 unsafe { crate::rva::clear_ped_tasks_real_locked(ped) };
+                st.street = None;
                 let (group, rel_before) = unsafe { join_player_group_locked(player, ped, "protag_whatup_adopt") };
                 record_recruited_ped(&mut st.recruited_history, ped, rel_before);
                 let blip_id = unsafe {
@@ -2472,7 +2624,10 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
                             pveh,
                             mveh,
                             now_ms,
-                        ) {
+                        )
+                        // Fork: on the focus rows meanwhile.
+                        .filter(|_| !crate::focus::replaces_place_prompts())
+                        {
                             CRIB_PROMPTS_VISIBLE.store(false, Ordering::Release);
                             DISMISS_PROMPT_VISIBLE.store(false, Ordering::Release);
                             FURNITURE_PROMPT_VISIBLE.store(true, Ordering::Release);
@@ -2484,7 +2639,7 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
                                 prim.kind.is_car(),
                                 None,
                             );
-                        } else if pveh.is_none() && mveh.is_none() {
+                        } else if pveh.is_none() && mveh.is_none() && !crate::focus::active() {
                             FURNITURE_PROMPT_VISIBLE.store(false, Ordering::Release);
                             CRIB_PROMPTS_VISIBLE.store(true, Ordering::Release);
                             DISMISS_PROMPT_VISIBLE.store(false, Ordering::Release);
@@ -2609,7 +2764,7 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
                     unsafe { reset_state_for_world_teardown_locked(&mut st, "companion gone on scene exit") };
                     return;
                 }
-                let (group, rel_before) = unsafe { join_player_group_locked(player, mandy, "exit_scene") };
+                let (group, rel_before) = unsafe { regroup_locked(&mut st, player, mandy, "exit_scene") };
                 record_recruited_ped(&mut st.recruited_history, mandy, rel_before);
                 st.flee_sample_ms = 0;
                 st.phase = Phase::Following {
@@ -2958,6 +3113,10 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
                 unsafe { cleanup_all_locked(&mut st, false, "companion dead or despawned during pickup") };
                 return;
             }
+            if crate::adult::says_no(mandy, "companion") {
+                unsafe { cleanup_all_locked(&mut st, true, "adults only") };
+                return;
+            }
             let Some(mpos) = entity_world_pos(mandy) else { return };
             let dist = ppos.dist(mpos);
             if dist > 5000.0 || now_ms.saturating_sub(started_ms) > PICKUP_TIMEOUT_MS {
@@ -3047,6 +3206,10 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
                 unsafe { cleanup_all_locked(&mut st, false, "companion died while following") };
                 return;
             }
+            if crate::adult::says_no(mandy, "companion") {
+                unsafe { cleanup_all_locked(&mut st, true, "adults only") };
+                return;
+            }
             let Some(mut mpos) = entity_world_pos(mandy) else { return };
             let mut dist = ppos.dist(mpos);
             if dist > ABANDON_FOLLOW_DIST_M {
@@ -3106,7 +3269,7 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
                             set_entity_coords_locked(mandy, open_pos, yaw);
                         }
                         let (new_group, rel_before) =
-                            unsafe { join_player_group_locked(player, mandy, "interior_stuck_rescue") };
+                            unsafe { regroup_locked(&mut st, player, mandy, "interior_stuck_rescue") };
                         group = new_group;
                         record_recruited_ped(&mut st.recruited_history, mandy, rel_before);
                         mpos = open_pos;
@@ -3153,7 +3316,7 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
                                 // Let native `CPedGroup` formation AI walk them smoothly to the player
                                 // (combining `task_follow_nav_mesh_to_coord` + `join_player_group` stalled movement).
                                 let (new_group, rel_before) =
-                                    unsafe { join_player_group_locked(player, mandy, "elevator_catchup") };
+                                    unsafe { regroup_locked(&mut st, player, mandy, "elevator_catchup") };
                                 group = new_group;
                                 record_recruited_ped(&mut st.recruited_history, mandy, rel_before);
                                 st.apt_exit_door = exit_door;
@@ -3209,7 +3372,7 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
                             let _ = clear_ped_tasks_primary_locked(mandy, true, true, true, true);
                         }
                         let (new_group, rel_before) =
-                            unsafe { join_player_group_locked(player, mandy, "anti_flee_recover") };
+                            unsafe { regroup_locked(&mut st, player, mandy, "anti_flee_recover") };
                         group = new_group;
                         record_recruited_ped(&mut st.recruited_history, mandy, rel_before);
                         st.last_flee_recover_ms = now_ms;
@@ -3230,11 +3393,21 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
                 st.flee_sample_ms = 0;
             }
 
+            let free_to_move =
+                !scene_active && !st.pending_enter_scene && !crate::undress::has_pending_entity_cmds();
+            if let Some(street) = st.street.as_mut().filter(|_| free_to_move) {
+                unsafe {
+                    crate::street_follow::pump_locked(
+                        street, now_ms, player, mandy, ppos, dist, jason_veh, mandy_veh,
+                    )
+                };
+            }
+
             if now_ms.saturating_sub(last_log_ms) >= 5000 {
                 last_log_ms = now_ms;
                 let mut in_group = group.is_some_and(|g| unsafe { is_ped_in_group_of_locked(mandy, &g, false) });
                 // Self-heal if the Xbox title ever dropped group membership after a vehicle/physics event.
-                if !in_group && !scene_active && !apt_activity_busy {
+                if !in_group && !scene_active && !apt_activity_busy && st.street.is_none() {
                     let (new_group, rel_before) =
                         unsafe { join_player_group_locked(player, mandy, "rejoin_follow") };
                     group = new_group;
@@ -3303,6 +3476,8 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
                         kb.get_pad(crate::keybinds::PadAction::SendHome),
                     )
                 };
+                // Fork: offered on whoever the player focuses, and so not here.
+                let on_focus = crate::focus::active();
                 let s_dismiss_lbl = format!("Send {} Home", spec.display_name);
                 let on_foot_near = jason_veh.is_none() && mandy_veh.is_none() && dist <= CRIB_PROMPT_DIST_M;
                 let player_yaw = crate::rva::entity_yaw(player);
@@ -3319,13 +3494,14 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
                         now_ms,
                     )
                 } else {
-                    if FURNITURE_PROMPT_VISIBLE.load(Ordering::Acquire) {
+                    if FURNITURE_PROMPT_VISIBLE.load(Ordering::Acquire) || crate::furniture::has_active_target() {
                         crate::furniture::clear_active_target();
                     }
                     None
                 };
-                if let Some((prim, sec)) = target {
-                    let show_dismiss = on_foot_near && !prim.kind.is_car();
+                // Fork: on the focus rows meanwhile.
+                if let Some((prim, sec)) = target.filter(|_| !crate::focus::replaces_place_prompts()) {
+                    let show_dismiss = on_foot_near && !prim.kind.is_car() && !on_focus;
                     CRIB_PROMPTS_VISIBLE.store(false, Ordering::Release);
                     DISMISS_PROMPT_VISIBLE.store(show_dismiss, Ordering::Release);
                     FURNITURE_PROMPT_VISIBLE.store(true, Ordering::Release);
@@ -3333,7 +3509,7 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
                     let s_lbl = sec.map(|t| format!("Use {} with {}", t.kind.prompt_noun(), spec.display_name));
                     let dismiss_arg = show_dismiss.then_some((s_dismiss_lbl.as_str(), secondary_bind));
                     crate::prompt::set_furniture_prompts(Some(&p_lbl), s_lbl.as_deref(), prim.kind.is_car(), dismiss_arg);
-                } else if show_base_crib_prompts {
+                } else if show_base_crib_prompts && !on_focus {
                     FURNITURE_PROMPT_VISIBLE.store(false, Ordering::Release);
                     CRIB_PROMPTS_VISIBLE.store(true, Ordering::Release);
                     DISMISS_PROMPT_VISIBLE.store(true, Ordering::Release);
@@ -3348,7 +3524,7 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
                         Some(&s_dismiss_lbl),
                         secondary_bind,
                     );
-                } else if on_foot_near {
+                } else if on_foot_near && !on_focus {
                     // Outdoors (or after finishing a truck-bed / car / wall scene) — always keep
                     // native "Send <Name> Home" available so the player can dismiss their date anywhere!
                     FURNITURE_PROMPT_VISIBLE.store(false, Ordering::Release);
@@ -3415,7 +3591,28 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
             let Some(mpos) = entity_world_pos(mandy) else { return };
             let dist = ppos.dist(mpos);
             let max_ms = if despawn_at_target { INTERIOR_DISMISS_MAX_MS } else { DISMISS_MAX_MS };
-            if dist >= DISMISS_DESPAWN_DIST_M || now_ms.saturating_sub(started_ms) >= max_ms {
+            let elapsed = now_ms.saturating_sub(started_ms);
+            let mut on_her_way = true;
+            // Fork: somebody from the street goes on with her own life, on foot. She once sat down in the car
+            // Jason had parked, and as she was seated at the end, nothing was left for her to do after it.
+            if st.street.is_some() && !despawn_at_target {
+                if let Some(veh) = ped_current_vehicle(mandy) {
+                    if now_ms.saturating_sub(last_task_ms) >= 1_500 {
+                        let _ = unsafe { task_leave_vehicle_locked(mandy, veh, 0) };
+                        last_task_ms = now_ms;
+                        tracing::info!("intimacy/bootycall: '{}' got into a vehicle on her way home: out again", spec.display_name);
+                    }
+                    wandering = false;
+                } else if wandering
+                    && !is_ped_task_active(mandy, TASK_ID_CONTROL_MOVEMENT)
+                    && now_ms.saturating_sub(last_task_ms) >= 5_000
+                {
+                    let _ = unsafe { task_wander_standard_locked(mandy, DEFAULT_NAVMESH_FINAL_HEADING, 0) };
+                    last_task_ms = now_ms;
+                }
+                on_her_way = wandering || elapsed >= 2 * max_ms;
+            }
+            if on_her_way && (dist >= DISMISS_DESPAWN_DIST_M || elapsed >= max_ms) {
                 unsafe { cleanup_all_locked(&mut st, true, "dismissal walk complete") };
                 return;
             }
@@ -3925,5 +4122,285 @@ mod tests {
         assert_eq!(cached_player_group(), Some(gid));
         remember_player_group(GroupId16::default());
         assert_eq!(cached_player_group(), Some(gid));
+    }
+}
+
+#[cfg(test)]
+mod street_tests {
+    use super::*;
+    use crate::sim::{self, Call};
+
+    fn adopt(on: bool) {
+        crate::street_follow::set_enabled(on);
+        request_adopt_live_companion(sim::ped(1), "Vice City Date", false);
+        pump(1_000);
+        assert!(matches!(STATE.lock().unwrap().phase, Phase::Following { .. }));
+        assert_eq!(STATE.lock().unwrap().street.is_some(), on);
+    }
+
+    fn pump(ms: u64) {
+        unsafe { pump_script_thread_locked(ms) };
+    }
+
+    fn orders() -> Vec<Call> {
+        sim::take_calls().into_iter().filter(|c| !matches!(c, Call::Block(..) | Call::Clear(_) | Call::Stop(_))).collect()
+    }
+
+    #[test]
+    fn street_date_walks_gets_in_and_gets_out() {
+        sim::isolated("bootycall::street_tests::street_date_walks_gets_in_and_gets_out", || {
+            sim::set_pos(1, 7.0);
+            adopt(true);
+            assert!(sim::blocked(1));
+            pump(1_100);
+            assert_eq!(orders(), [Call::Nav(1)]);
+            sim::set_in_car(0, true);
+            pump(1_200);
+            assert_eq!(orders(), [Call::Enter(1, 0)]);
+            pump(6_000);
+            assert!(orders().is_empty(), "already getting in");
+            sim::set_in_car(1, true);
+            pump(7_000);
+            assert!(orders().is_empty());
+            sim::set_in_car(0, false);
+            pump(8_000);
+            assert_eq!(orders(), [Call::Leave(1)]);
+            sim::set_in_car(1, false);
+            pump(9_000);
+            assert_eq!(orders(), [Call::Nav(1)]);
+        });
+    }
+
+    /// Jason stands still for a minute with her beside him. Her own street walk is played by the test:
+    /// with no task on her she goes away, as in the game's log.
+    fn minute_beside_him(idle_loaded: bool) -> Vec<Call> {
+        sim::set_idle_loaded(idle_loaded);
+        sim::set_pos(1, 7.0);
+        adopt(true);
+        sim::take_calls();
+        let (mut x, mut turning_since, mut out) = (7.0f32, 0u64, Vec::new());
+        for t in (1_100..=61_100).step_by(100) {
+            pump(t);
+            let new = orders();
+            if new.contains(&Call::Face(1)) {
+                turning_since = t;
+            }
+            out.extend(new);
+            match sim::task(1) {
+                0x41 => {
+                    x = (x - 0.15).max(1.5);
+                    if x == 1.5 { sim::end_task(1) }
+                }
+                crate::rva::TASK_ID_TURN_TO_FACE_ENTITY if t - turning_since >= 500 => sim::end_task(1),
+                0 => x += 0.14,
+                _ => {}
+            }
+            assert!(t < 6_000 || x < 3.2, "she left him at t={t}: {x}");
+            sim::set_pos(1, x);
+        }
+        out
+    }
+
+    #[test]
+    fn street_date_stays_beside_him_for_a_minute() {
+        sim::isolated("bootycall::street_tests::street_date_stays_beside_him_for_a_minute", || {
+            let mut calls = minute_beside_him(true);
+            calls.dedup();
+            assert_eq!(calls, [Call::Nav(1), Call::Face(1), Call::Anim(1)], "one walk, one turn, one idle");
+            // He moves off: the idle is taken off her and she walks again.
+            sim::set_pos(1, 6.0);
+            sim::take_calls();
+            pump(61_300);
+            let c = sim::take_calls();
+            assert!(c.iter().position(|c| *c == Call::Clear(1)) < c.iter().position(|c| *c == Call::Nav(1)), "{c:?}");
+            // Back beside him, then he gets in the car.
+            sim::end_task(1);
+            sim::set_pos(1, 2.0);
+            pump(62_500);
+            sim::end_task(1);
+            pump(62_700);
+            assert_eq!(sim::task(1), crate::rva::TASK_ID_SCRIPTED_ANIM);
+            sim::set_in_car(0, true);
+            sim::take_calls();
+            pump(62_900);
+            assert_eq!(orders(), [Call::Enter(1, 0)]);
+            sim::set_in_car(0, false);
+            sim::end_task(1);
+            pump(63_100);
+            sim::end_task(1);
+            pump(63_300);
+            // Sent home from the idle: cleared, unblocked and on her way.
+            STATE.lock().unwrap().pending_dismiss = true;
+            sim::take_calls();
+            pump(63_500);
+            assert_eq!(orders(), [Call::Wander(1)]);
+            assert!(!sim::blocked(1) && sim::task(1) == 0xFFFF);
+        });
+    }
+
+    #[test]
+    fn the_row_says_what_the_box_would() {
+        sim::isolated("bootycall::street_tests::the_row_says_what_the_box_would", || {
+            LIVE_PARTNER_IS_MALE.store(true, Ordering::Release);
+            assert_eq!(try_outfit_row(), Some(Some("Have Sex (Keep Outfits)")));
+            LIVE_PARTNER_IS_MALE.store(false, Ordering::Release);
+            assert_eq!(try_outfit_row(), Some(Some("Have Sex (Her Outfit)")));
+            sim::set_pos(1, 1.5);
+            adopt(true);
+            assert_eq!(try_outfit_row(), Some(Some("Have Sex (Her Outfit)")));
+            STATE.lock().unwrap().active_spec.is_mandy_bootycall = true;
+            assert_eq!(try_outfit_row(), Some(Some("Have Sex (Her Bikini)")));
+            let mut st = STATE.lock().unwrap();
+            assert_eq!(try_outfit_row(), None, "in use");
+            st.active_spec.is_paying_client = true;
+            drop(st);
+            assert_eq!(try_outfit_row(), Some(None), "his own box");
+        });
+    }
+
+    /// With the game's `TASK_STAND_STILL`: one gesture now and then, and never away from him.
+    #[test]
+    fn street_date_stands_with_the_games_posture() {
+        sim::isolated("bootycall::street_tests::street_date_stands_with_the_games_posture", || {
+            sim::plant_stand_still();
+            assert!(crate::rva::stand_still_ok());
+            let calls = minute_beside_him(true);
+            let stood = calls.iter().position(|c| *c == Call::Still(1)).unwrap();
+            assert!(calls[..stood].iter().all(|c| matches!(c, Call::Nav(1) | Call::Face(1))), "{calls:?}");
+            let after: Vec<_> = calls[stood..].iter().filter(|c| **c != Call::Face(1)).cloned().collect();
+            let anims = after.iter().filter(|c| **c == Call::Anim(1)).count();
+            assert!((1..=2).contains(&anims), "{calls:?}");
+            // He moves off and she comes along; sent home from there she is free.
+            sim::end_task(1);
+            sim::set_pos(1, 2.0);
+            for t in (62_000..66_000).step_by(100) {
+                pump(t);
+                // Turns and gestures come to their end.
+                if sim::task(1) != crate::rva::TASK_ID_STAND_STILL && t % 500 == 0 {
+                    sim::end_task(1);
+                }
+            }
+            assert_eq!(sim::task(1), crate::rva::TASK_ID_STAND_STILL);
+            sim::set_pos(1, 6.0);
+            sim::take_calls();
+            pump(66_300);
+            assert_eq!(orders(), [Call::Nav(1)]);
+            STATE.lock().unwrap().pending_dismiss = true;
+            pump(66_500);
+            assert!(!sim::blocked(1) && sim::task(1) == 0xFFFF);
+        });
+    }
+
+    #[test]
+    fn street_date_stays_even_without_the_idle() {
+        sim::isolated("bootycall::street_tests::street_date_stays_even_without_the_idle", || {
+            let calls = minute_beside_him(false);
+            let last_nav = calls.iter().rposition(|c| *c == Call::Nav(1)).unwrap();
+            assert!(calls[last_nav + 1..].iter().all(|c| *c == Call::Face(1)));
+            assert!(calls[last_nav + 1..].len() > 50);
+        });
+    }
+
+    #[test]
+    fn a_date_whose_data_says_no_is_let_go() {
+        sim::isolated("bootycall::street_tests::a_date_whose_data_says_no_is_let_go", || {
+            sim::set_pos(1, 7.0);
+            adopt(true);
+            // Data missing for a moment: no orders, but she is not sent off.
+            sim::set_data(1, sim::Data::NoPerson);
+            sim::take_calls();
+            pump(1_100);
+            assert!(orders().is_empty() && active_companion_ped().is_some());
+            sim::set_data(1, sim::Data::Adult);
+            sim::set_model(sim::Data::ChildFlag);
+            pump(1_300);
+            assert!(orders().iter().all(|c| *c == Call::Wander(1)));
+            assert!(active_companion_ped().is_none() && !sim::blocked(1));
+            // Turned away between the yes and the pick-up.
+            sim::set_model(sim::Data::Adult);
+            request_adopt_live_companion(sim::ped(1), "x", false);
+            sim::set_data(1, sim::Data::ChildClass);
+            pump(1_500);
+            assert!(active_companion_ped().is_none());
+        });
+    }
+
+    #[test]
+    fn street_date_is_left_alone_in_a_scene_and_follows_after_it() {
+        sim::isolated("bootycall::street_tests::street_date_is_left_alone_in_a_scene_and_follows_after_it", || {
+            sim::set_pos(1, 7.0);
+            adopt(true);
+            on_scene_started();
+            sim::take_calls();
+            pump(1_100);
+            assert!(matches!(STATE.lock().unwrap().phase, Phase::InScene { .. }));
+            pump(5_000);
+            assert!(orders().is_empty());
+            on_scene_stopped(true);
+            pump(6_000);
+            pump(6_100);
+            assert_eq!(orders(), [Call::Nav(1)]);
+        });
+    }
+
+    #[test]
+    fn sending_her_home_ends_the_orders() {
+        sim::isolated("bootycall::street_tests::sending_her_home_ends_the_orders", || {
+            sim::set_pos(1, 7.0);
+            adopt(true);
+            STATE.lock().unwrap().pending_dismiss = true;
+            sim::take_calls();
+            pump(1_100);
+            assert_eq!(orders(), [Call::Wander(1)]);
+            assert!(!sim::blocked(1));
+            unsafe { cleanup_all_locked(&mut STATE.lock().unwrap(), false, "test") };
+            assert!(STATE.lock().unwrap().street.is_none());
+        });
+    }
+
+    /// Sent home, she sits down in the parked car. She is told to get out, walks, and is left walking.
+    #[test]
+    fn sent_home_she_ends_up_walking_and_free() {
+        sim::isolated("bootycall::street_tests::sent_home_she_ends_up_walking_and_free", || {
+            for sits in [None, Some(5_000), Some(24_000)] {
+                sim::set_pos(1, 7.0);
+                adopt(true);
+                STATE.lock().unwrap().pending_dismiss = true;
+                sim::take_calls();
+                let mut all = vec![];
+                for t in (1_100..45_000).step_by(100) {
+                    if sits == Some(t - 100) {
+                        sim::set_in_car(1, true);
+                        sim::end_task(1);
+                    }
+                    if sits.is_some_and(|s| t == s + 2_100) {
+                        assert_eq!(sim::task(1), 0x35, "told to get out");
+                        sim::set_in_car(1, false);
+                        sim::end_task(1);
+                    }
+                    pump(t);
+                    all.extend(sim::take_calls());
+                }
+                assert!(matches!(STATE.lock().unwrap().phase, Phase::Idle), "{sits:?}");
+                assert!(!sim::blocked(1) && sim::task(1) == 0xFFFF, "{sits:?}: {all:?}");
+                // Nothing takes the walk away after it is given.
+                let last = all.iter().rposition(|c| *c == Call::Wander(1)).unwrap();
+                assert!(!all[last..].iter().any(|c| matches!(c, Call::Stop(1) | Call::Clear(1))), "{all:?}");
+                assert_eq!(all.contains(&Call::Leave(1)), sits.is_some());
+            }
+        });
+    }
+
+    #[test]
+    fn switched_off_she_joins_the_group_as_before() {
+        sim::isolated("bootycall::street_tests::switched_off_she_joins_the_group_as_before", || {
+            sim::set_pos(1, 7.0);
+            adopt(false);
+            sim::set_in_car(0, true);
+            pump(1_100);
+            assert_eq!(orders(), [Call::Join(1)]);
+            pump(7_000);
+            assert!(orders().iter().all(|c| *c == Call::Join(1)));
+        });
     }
 }

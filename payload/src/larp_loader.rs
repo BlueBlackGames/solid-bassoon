@@ -37,7 +37,7 @@ struct InstalledDetour {
 static PAGES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 static DETOURS: Mutex<Vec<InstalledDetour>> = Mutex::new(Vec::new());
 
-fn is_committed_exec(addr: usize, len: usize) -> bool {
+pub(crate) fn is_committed_exec(addr: usize, len: usize) -> bool {
     const EXEC_MASK: u32 =
         PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
     let Some(end) = addr.checked_add(len) else {
@@ -65,7 +65,7 @@ fn is_committed_exec(addr: usize, len: usize) -> bool {
         && region_end >= end
 }
 
-fn is_committed_read(addr: usize, len: usize) -> bool {
+pub(crate) fn is_committed_read(addr: usize, len: usize) -> bool {
     const READ_MASK: u32 = PAGE_READONLY
         | PAGE_READWRITE
         | PAGE_WRITECOPY
@@ -187,6 +187,19 @@ unsafe fn detect_external_detour(target: usize) -> Option<ExternalDetour> {
         }
     }
     None
+}
+
+/// Fork: whether `detour` would accept `target`: the stock bytes, or a jump it knows how to chain.
+///
+/// # Safety
+/// `target..target + displaced.len()` must be readable.
+pub(crate) unsafe fn can_detour(target: usize, displaced: &[u8]) -> Result<(), String> {
+    let actual = unsafe { std::slice::from_raw_parts(target as *const u8, displaced.len()) };
+    if actual == displaced || unsafe { detect_external_detour(target) }.is_some() {
+        Ok(())
+    } else {
+        Err(format!("unknown bytes at {target:#x}: {actual:02x?}"))
+    }
 }
 
 fn alloc_near(target: usize) -> Result<usize, String> {

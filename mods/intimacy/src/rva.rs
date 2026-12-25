@@ -1831,6 +1831,34 @@ pub fn lookup_model(key: u64) -> Option<(u32, usize)> {
     }
 }
 
+/// Fork: `CBaseModelInfo*` for a model number, as `lookup_model` finds it for a key.
+pub fn model_record_by_number(number: u32) -> Option<usize> {
+    let b = base();
+    if b == 0 || (number & NO_MODEL) == NO_MODEL {
+        return None;
+    }
+    let number = (number & NO_MODEL) as usize;
+    unsafe {
+        let in_use = rd::<usize>(b + RVA_IN_USE)?;
+        if (rd::<u8>(in_use + (number >> 3))? >> (number & 7)) & 1 == 0 {
+            return None;
+        }
+        let records = rd::<usize>(b + RVA_RECORDS)?;
+        rd::<usize>(records + number * rd::<u32>(b + RVA_STRIDE)? as usize).filter(|&r| r != 0)
+    }
+}
+
+/// Fork: the ped's own body component (`GetReqInfo`), missing until the game has attached it.
+pub fn ped_req_info(ped: usize) -> Option<usize> {
+    let b = base();
+    if b == 0 || !is_ped_live(ped) {
+        return None;
+    }
+    let handle = unsafe { rd::<u32>(ped + ENT_HANDLE_OFF)? };
+    let get_req: unsafe extern "win64" fn(u32) -> usize = unsafe { std::mem::transmute(b + RVA_GET_REQ_INFO) };
+    Some(unsafe { get_req(handle) }).filter(|&i| is_valid_ptr(i))
+}
+
 /// Resolves `CBaseModelInfo*` for a 64-bit `mm3_64` model key (e.g. `MANDY_MODEL_KEY`).
 pub fn lookup_model_record(key: u64) -> Option<usize> {
     lookup_model(key).map(|(_, rec)| rec)
@@ -2530,11 +2558,12 @@ pub fn find_mandy_near(player: usize, origin: Vec3, max_dist: f32) -> Option<(us
 }
 
 /// Finds the nearest live non-player ped within `max_dist` meters of `origin` (for debug/replay hotkey).
+/// Fork: only among those who pass the adults-only check.
 pub fn find_nearest_ped(player: usize, origin: Vec3, max_dist: f32) -> Option<(usize, Vec3)> {
     let mut best: Option<(usize, Vec3, f32)> = None;
     for_each_live_ped(player, |ped, pos, _| {
         let d = pos.dist(origin);
-        if d <= max_dist && best.map_or(true, |b| d < b.2) {
+        if d <= max_dist && best.map_or(true, |b| d < b.2) && crate::adult::ok(ped, "nearest person") {
             best = Some((ped, pos, d));
         }
     });
@@ -2579,6 +2608,227 @@ pub fn entity_bone_world_pos(ent: usize, tag: u32) -> Option<Vec3> {
     let ok = unsafe { f(ent, tag, &mut out.0) };
     (ok != 0).then_some(Vec3::new(out.0[0], out.0[1], out.0[2]))
 }
+
+/// Fork: what `focus.rs` asks the game. Only looked at when `intimacy.focus_prompts` is on, so a game
+/// where they differ still starts the mod.
+/// `(player: u8, out: *mut EntityRef16, 0, 1) -> bool`, inside `GET_PLAYER_INTERACTION_TARGET_ENTITY`.
+pub const RVA_FOCUS_TARGET: usize = 0x020F_4C30;
+const ENTRY_FOCUS_TARGET: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28];
+/// `(player: u8) -> bool`, inside `_IS_PLAYER_INTERACTIVE_FOCUSING`.
+pub const RVA_FOCUS_HELD: usize = 0x0451_5940;
+const ENTRY_FOCUS_HELD: &[u8] =
+    &[0x48, 0x83, 0xEC, 0x28, 0xE8, 0xE7, 0xA9, 0xF9, 0xFB, 0x48, 0x85, 0xC0, 0x74, 0x2A];
+/// `(CPed*, flags: u32) -> bool`, inside `IS_PED_ARMED`. Known by the call the native makes to it.
+pub const RVA_PED_ARMED: usize = 0x04AA_7FF0;
+const RVA_PED_ARMED_CALL: usize = 0x04A8_927A;
+const BYTES_PED_ARMED_CALL: &[u8] = &[0xE8, 0x71, 0xED, 0x01, 0x00, 0x48, 0x8B, 0x4E, 0x08, 0x0F, 0xB6, 0xC0];
+/// Melee, explosives and the rest.
+const ARMED_ANY: u32 = 7;
+
+pub fn focus_functions_ok() -> bool {
+    let b = base();
+    b != 0
+        && [
+            ("focus target", RVA_FOCUS_TARGET, ENTRY_FOCUS_TARGET),
+            ("focus held", RVA_FOCUS_HELD, ENTRY_FOCUS_HELD),
+            ("ped armed", RVA_PED_ARMED_CALL, BYTES_PED_ARMED_CALL),
+        ]
+        .iter()
+        .all(|&(name, rva, want)| {
+            let ok = check_bytes(b + rva, want);
+            if !ok {
+                tracing::warn!("intimacy/focus: {name} (+{rva:#x}) is not what was expected");
+            }
+            ok
+        })
+}
+
+/// Fork: `(on: u8)`, what `SET_MISSION_FLAG` calls: it only keeps the byte. There is no native to read it back.
+/// Known from VISE (MIT), `game_ui.cpp`; checked in this version. `is_on_mission` above always says no.
+pub const RVA_MISSION_FLAG_SETTER: usize = 0x03E9_5DE0;
+
+/// Whether the game says that a mission is on. `None` when the function is not the expected one.
+pub fn mission_flag() -> Option<bool> {
+    let b = base();
+    if b == 0 {
+        return None;
+    }
+    let at = b + RVA_MISSION_FLAG_SETTER;
+    let c = unsafe { rd::<[u8; 15]>(at) }?;
+    let [0x38, 0x0D, a0, a1, a2, a3, 0x74, 0x06, 0x88, 0x0D, b0, b1, b2, b3, 0xC3] = c else { return None };
+    let read = at.wrapping_add(6).wrapping_add(i32::from_le_bytes([a0, a1, a2, a3]) as isize as usize);
+    let written = at.wrapping_add(14).wrapping_add(i32::from_le_bytes([b0, b1, b2, b3]) as isize as usize);
+    if read != written {
+        return None;
+    }
+    unsafe { rd::<u8>(read) }.map(|v| v != 0)
+}
+
+/// Fork: what is called when a scene is over: `(where the native's handler calls it, the function)`. The call has to be
+/// there in this version, so that a function is only used if it is the one behind that native.
+pub const RVA_HEALTH_NOW: usize = 0x05DA_B190;
+pub const RVA_HEALTH_MAX: usize = 0x03C2_FDF0;
+pub const RVA_HEALTH_SET: usize = 0x03C2_73D0;
+pub const RVA_ABILITY_OF: usize = 0x0124_8370;
+pub const RVA_ABILITY_METER: usize = 0x0451_6C50;
+pub const RVA_ABILITY_METER_SET: usize = 0x0451_0370;
+pub const RVA_INCAPACITATED: usize = 0x03CE_1050;
+pub const RVA_VEHICLE_ON_FIRE: usize = 0x04C0_6050;
+pub const RVA_ENTITY_ON_FIRE: usize = 0x0208_3AE0;
+/// `UI_PROMPT_SET_HOLD_MODE`: `(prompt, ms)`.
+pub const RVA_PROMPT_HOLD_MODE: usize = 0x022D_BB20;
+type CallSite = (usize, usize);
+/// ENTITY::GET_ENTITY_HEALTH 0x158C3F087DC97878, GET_ENTITY_MAX_HEALTH 0x92E8F3C3EA28A89F, SET_ENTITY_HEALTH
+/// 0x742054EA53D89812.
+const HEALTH_CALLS: [CallSite; 3] = [(0x03C0_9F7E, RVA_HEALTH_NOW), (0x03C0_A424, RVA_HEALTH_MAX), (0x03C1_3C34, RVA_HEALTH_SET)];
+/// PLAYER::_GET_PLAYER_SPECIAL_ABILITY_METER 0xCB46515410D66217, _SET_PLAYER_SPECIAL_ABILITY_METER 0x74C5D2DAF356C98E.
+const ABILITY_CALLS: [CallSite; 3] = [(0x0450_148A, RVA_ABILITY_METER), (0x0450_8378, RVA_ABILITY_METER_SET), (0x0451_0381, RVA_ABILITY_OF)];
+/// PED::IS_PED_INCAPACITATED 0x2BFDD4D201674F42.
+const INCAPACITATED_CALL: CallSite = (0x03CD_4774, RVA_INCAPACITATED);
+/// VEHICLE::IS_VEHICLE_ON_FIRE 0xAC4B03AA1BBE659C, FIRE::IS_ENTITY_ON_FIRE 0x31DA83C1E4283C8E.
+const FIRE_CALLS: [CallSite; 2] = [(0x04BF_6C7E, RVA_VEHICLE_ON_FIRE), (0x03C0_E2EE, RVA_ENTITY_ON_FIRE)];
+/// HUD::UI_PROMPT_SET_HOLD_MODE 0x8790E747CED66069.
+const HOLD_CALL: CallSite = (0x0450_C6FF, RVA_PROMPT_HOLD_MODE);
+
+/// Whether the game calls (or jumps to) `to` at `at`.
+fn calls(&(at, to): &CallSite) -> bool {
+    let b = base();
+    b != 0
+        && unsafe { rd::<[u8; 5]>(b + at) }.is_some_and(|[op, a, c, d, e]| {
+            matches!(op, 0xE8 | 0xE9) && (at + 5).wrapping_add_signed(i32::from_le_bytes([a, c, d, e]) as isize) == to
+        })
+}
+pub fn hold_mode_ok() -> bool {
+    calls(&HOLD_CALL)
+}
+
+/// The game's calls as it has them, for the tests.
+#[cfg(test)]
+pub fn sim_calls() -> Vec<(usize, usize)> {
+    [HEALTH_CALLS.as_slice(), &ABILITY_CALLS, &FIRE_CALLS, &[INCAPACITATED_CALL, HOLD_CALL]].concat()
+}
+
+/// Whether the vehicle burns. `None` when that cannot be asked.
+pub unsafe fn vehicle_on_fire_locked(veh: usize) -> Option<bool> {
+    if !FIRE_CALLS.iter().all(calls) {
+        return None;
+    }
+    let r = unsafe { entity_ptr_to_ref16_locked(veh)? };
+    Some([RVA_VEHICLE_ON_FIRE, RVA_ENTITY_ON_FIRE].into_iter().any(|rva| {
+        let f: unsafe extern "win64" fn(*const EntityRef16) -> u8 = unsafe { std::mem::transmute(base() + rva) };
+        // It may write over what it is given.
+        let r = r;
+        unsafe { f(&r) != 0 }
+    }))
+}
+
+/// Whether the game has the ped knocked out. `None` when that cannot be asked.
+pub unsafe fn ped_incapacitated_locked(ped: usize) -> Option<bool> {
+    if !is_ped_live(ped) || !calls(&INCAPACITATED_CALL) {
+        return None;
+    }
+    let f: unsafe extern "win64" fn(usize) -> u8 = unsafe { std::mem::transmute(base() + RVA_INCAPACITATED) };
+    Some(unsafe { f(ped) != 0 })
+}
+
+/// Health up to the present maximum, which stays as it is: `(before, after, maximum)`. `None` when the functions are not
+/// the expected ones. Must run on the script thread under `RVA_NATIVES_LOCK`.
+pub unsafe fn fill_health_locked(ped: usize) -> Option<(i32, i32, i32)> {
+    if !is_ped_live(ped) || !HEALTH_CALLS.iter().all(calls) {
+        return None;
+    }
+    let b = base();
+    let now: unsafe extern "win64" fn(*const EntityRef16) -> i32 = unsafe { std::mem::transmute(b + RVA_HEALTH_NOW) };
+    let max: unsafe extern "win64" fn(usize) -> i32 = unsafe { std::mem::transmute(b + RVA_HEALTH_MAX) };
+    let set: unsafe extern "win64" fn(*const EntityRef16, i32, *const EntityRef16, u8, u8) = unsafe { std::mem::transmute(b + RVA_HEALTH_SET) };
+    let r = unsafe { entity_ptr_to_ref16_locked(ped)? };
+    let (before, top) = unsafe { (now(&r), max(ped)) };
+    if before > 0 && before < top {
+        unsafe { set(&r, top, &EntityRef16::default(), 0, 0) };
+    }
+    Some((before, unsafe { now(&r) }, top))
+}
+
+/// Fills the special ability's meters: `(before, after)` for each of the two the player may have. The first is the one
+/// that the game's own food and drink fill (`0x01A6_1A60`, kind 1). `None` as above.
+pub unsafe fn fill_ability_locked(ped: usize) -> Option<[Option<(f32, f32)>; 2]> {
+    if !is_ped_live(ped) || !ABILITY_CALLS.iter().all(calls) {
+        return None;
+    }
+    let b = base();
+    let of: unsafe extern "win64" fn(usize) -> usize = unsafe { std::mem::transmute(b + RVA_ABILITY_OF) };
+    let get: unsafe extern "win64" fn(usize, i32) -> f32 = unsafe { std::mem::transmute(b + RVA_ABILITY_METER) };
+    let set: unsafe extern "win64" fn(usize, i32, f32) = unsafe { std::mem::transmute(b + RVA_ABILITY_METER_SET) };
+    let has = unsafe { of(ped) };
+    Some([0, 1].map(|i| {
+        let there = is_valid_ptr(has) && unsafe { rd::<usize>(has + 0x70 + i * 8) }.is_some_and(is_valid_ptr);
+        there.then(|| unsafe {
+            let before = get(ped, i as i32);
+            // A share of the maximum: the game multiplies it itself.
+            set(ped, i as i32, 1.0);
+            (before, get(ped, i as i32))
+        })
+    }))
+}
+
+/// Fork: `TASK::TASK_STAND_STILL`, `(ped: *const EntityRef16, ms: i32)`, -1 for no limit. The native
+/// `0x126CE6A66E641EC1` is at `RVA_STAND_STILL_HANDLER`: it writes its own hash as a result and calls this.
+pub const RVA_TASK_STAND_STILL: usize = 0x05E5_2B90;
+pub const TASK_ID_STAND_STILL: u32 = 0xB4;
+const RVA_STAND_STILL_HANDLER: usize = 0x044C_84E0;
+/// The call to it, the hash, its beginning, and the task number it hands on.
+const STAND_STILL_BYTES: [(usize, &[u8]); 4] = [
+    (RVA_STAND_STILL_HANDLER + 0x31, &[0xE8, 0x7A, 0xA6, 0x98, 0x01]),
+    (RVA_STAND_STILL_HANDLER + 0x47, &[0x48, 0xB9, 0xC1, 0x1E, 0x64, 0x6E, 0xA6, 0xE6, 0x6C, 0x12]),
+    (RVA_TASK_STAND_STILL, &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x68, 0x83, 0xFA, 0xFF, 0x48, 0x89, 0xCF, 0x0F, 0x95, 0xC0]),
+    (RVA_TASK_STAND_STILL + 0x73, &[0x41, 0xB8, 0xB4, 0x00, 0x00, 0x00, 0xE8]),
+];
+
+pub fn stand_still_ok() -> bool {
+    let b = base();
+    b != 0 && STAND_STILL_BYTES.iter().all(|&(rva, want)| check_bytes(b + rva, want))
+}
+
+/// Has her stand where she is, with the game's own posture, until she is given something else to do. Needs
+/// `stand_still_ok`. Must run on the script thread under `RVA_NATIVES_LOCK`.
+pub unsafe fn task_stand_still_locked(ped: usize) -> bool {
+    let b = base();
+    if b == 0 || !is_ped_live(ped) {
+        return false;
+    }
+    let Some(ped_ref) = (unsafe { entity_to_ref16_locked(ped) }) else { return false };
+    let f: unsafe extern "win64" fn(*const EntityRef16, i32) = unsafe { std::mem::transmute(b + RVA_TASK_STAND_STILL) };
+    unsafe { f(&ped_ref, -1) };
+    true
+}
+
+/// The three below need `focus_functions_ok` and `RVA_NATIVES_LOCK`.
+pub unsafe fn player_focus_held_locked() -> bool {
+    let f: unsafe extern "win64" fn(u8) -> u8 = unsafe { std::mem::transmute(base() + RVA_FOCUS_HELD) };
+    unsafe { f(0) != 0 }
+}
+
+pub unsafe fn ped_is_armed_locked(ped: usize) -> bool {
+    let f: unsafe extern "win64" fn(usize, u32) -> u8 = unsafe { std::mem::transmute(base() + RVA_PED_ARMED) };
+    unsafe { f(ped, ARMED_ANY) != 0 }
+}
+
+pub unsafe fn player_focus_target_locked() -> Option<EntityRef16> {
+    let f: unsafe extern "win64" fn(u8, *mut EntityRef16, u8, u8) -> u8 =
+        unsafe { std::mem::transmute(base() + RVA_FOCUS_TARGET) };
+    let mut out = EntityRef16::default();
+    (unsafe { f(0, &mut out, 0, 1) } != 0 && out.0[0] != 0).then_some(out)
+}
+
+#[cfg(test)]
+pub const STAND_STILL_SIM: [(usize, &[u8]); 4] = STAND_STILL_BYTES;
+
+#[cfg(test)]
+pub const FOCUS_SIM: [(usize, &[u8]); 3] = [
+    (RVA_FOCUS_TARGET, ENTRY_FOCUS_TARGET),
+    (RVA_FOCUS_HELD, ENTRY_FOCUS_HELD),
+    (RVA_PED_ARMED_CALL, BYTES_PED_ARMED_CALL),
+];
 
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Default)]
@@ -3848,6 +4098,9 @@ pub unsafe fn spawn_world_ped_stock_locked(
     if b == 0 || (model_idx & NO_MODEL) == NO_MODEL || !pos.x.is_finite() || !pos.y.is_finite() || !pos.z.is_finite() {
         return None;
     }
+    if !crate::adult::model_number_ok(model_idx, "person creation") {
+        return None;
+    }
     #[repr(C, align(16))]
     struct PedCreateParamsBuf([u8; 0x180]);
     let mut params = PedCreateParamsBuf([0u8; 0x180]);
@@ -4804,7 +5057,7 @@ const ENTRY_CTRL_DISABLE_INNER: &[u8] = &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x
 const RVA_CTRL_HASH_TO_INPUT: usize = 0x00B1_B050;
 const ENTRY_CTRL_HASH_TO_INPUT: &[u8] = &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x48];
 
-const RVA_TIMER_PAUSE_COUNTS: usize = 0x0744_62F0;
+pub const RVA_TIMER_PAUSE_COUNTS: usize = 0x0744_62F0;
 
 /// Rockstar's full control-disable reason bitmask (`0x46 | 1`, verified at `0x1408788CB` & `0x142233121`).
 const CTRL_DISABLE_ALL_REASON: u32 = 0x47;
@@ -4870,6 +5123,18 @@ pub unsafe fn lock_gameplay_controls_for_frame(mode: ControlLockMode) {
                 unsafe { enable_input(map, &out) };
                 pause_enabled += 1;
             }
+        }
+
+        // Fork 13: and looking around, while the right stick is to turn the game's own camera. The game itself switches
+        // these two off when its camera is not to turn (`0x00F8_8DE0`, `0x036E_2860`).
+        if crate::stick_look::game_looks() {
+            let mut given = 0;
+            for (id, flag) in ["INPUT_LOOK_LR", "INPUT_LOOK_UD"].into_iter().filter_map(|n| unsafe { control_id(b, n) }) {
+                let [lo, hi] = id.to_le_bytes();
+                unsafe { enable_input(map, &[lo, hi, flag, 0]) };
+                given += 1;
+            }
+            crate::stick_look::note_given(given);
         }
 
         if !LOGGED_SCENE_LOCK.swap(true, Ordering::Relaxed) {
@@ -4970,6 +5235,174 @@ pub unsafe fn lock_gameplay_controls_for_frame(mode: ControlLockMode) {
             }
         }
         unlock_fn(mutex);
+    }
+}
+
+// Fork 12: what a controller button does in the game is held back while the mod has a row on it.
+//
+// A control of the map is `CTRL_ENTRY_SIZE` bytes: its id at `+0x12C`, and at `+0x1C` / `+0x20` how many and which
+// physical inputs set it off (`0x041C_C670` reads them; `param & 0xF000 == 0x3000` is a digital pad button, as the
+// game's own choice of icon tells them, `0x0223_39E0`).
+const CTRL_ENTRY_SIZE: usize = 0x160;
+const CTRL_ENTRY_ID: usize = 0x12C;
+const CTRL_ENTRY_PARAMS: usize = 0x1C;
+/// More controls than this on one button: it was not read right.
+const MAX_ON_BUTTON: usize = 48;
+
+/// The one pad button that sets a control off. None: none, more than one, or it cannot be read.
+unsafe fn pad_param_of(entry: usize) -> Option<u32> {
+    let mut found = None;
+    for p in unsafe { pad_params(entry) } {
+        if found.is_some_and(|f| f != p) {
+            return None;
+        }
+        found = Some(p);
+    }
+    found
+}
+unsafe fn pad_params(entry: usize) -> impl Iterator<Item = u32> {
+    let n = unsafe { rd::<u32>(entry + CTRL_ENTRY_PARAMS) }.filter(|&n| n <= 16).unwrap_or(0) as usize;
+    let at = unsafe { rd::<usize>(entry + CTRL_ENTRY_PARAMS + 4) }.filter(|&a| is_valid_ptr(a));
+    (0..at.map_or(0, |_| n)).filter_map(move |i| unsafe { rd::<u32>(at? + i * 4) }).filter(|p| p & 0xF000 == 0x3000)
+}
+
+struct HeldBack {
+    mask: u32,
+    at: u64,
+    table: usize,
+    entries: Vec<usize>,
+}
+static HELD_BACK: std::sync::Mutex<HeldBack> = std::sync::Mutex::new(HeldBack { mask: 0, at: 0, table: 0, entries: Vec::new() });
+
+/// Switches off for this frame every control of the game that the pad buttons in `mask` set off, but the one the
+/// mod's own row is drawn with. Where the buttons cannot be read, the controls known by name. In the same place and
+/// way as `lock_gameplay_controls_for_frame`: without another call the game has them back in the next frame.
+pub unsafe fn hold_back_pad_buttons(mask: u32, now: u64) {
+    let b = base();
+    if b == 0 || mask == 0 || is_game_paused() {
+        return;
+    }
+    let map = b + RVA_G_CONTROL_INPUT_MAP;
+    let Some(table) = (unsafe { rd::<usize>(map + 0x48) }).filter(|&t| is_valid_ptr(t)) else { return };
+    let Ok(mut held) = HELD_BACK.try_lock() else { return };
+    let again = held.mask != mask || held.table != table || now.saturating_sub(held.at) >= 1_000;
+    // Asked before the lock, which `hash_to_input` takes itself.
+    let named = if again { unsafe { names_on(b, mask) } } else { Vec::new() };
+    let lock_fn: unsafe extern "win64" fn(usize) = unsafe { std::mem::transmute(b + RVA_CTRL_MUTEX_LOCK) };
+    let unlock_fn: unsafe extern "win64" fn(usize) = unsafe { std::mem::transmute(b + RVA_CTRL_MUTEX_UNLOCK) };
+    let disable_inner: unsafe extern "win64" fn(usize, usize, *const u32, u8) = unsafe { std::mem::transmute(b + RVA_CTRL_DISABLE_INNER) };
+    let mutex = map + 0x08;
+    let reason: u32 = CTRL_DISABLE_ALL_REASON;
+    let mut notes = Vec::new();
+    unsafe {
+        lock_fn(mutex);
+        if again {
+            *held = HeldBack { mask, at: now, table, entries: controls_on(map, table, &named, &mut notes) };
+        }
+        for &entry in &held.entries {
+            disable_inner(map, entry, &reason, 0);
+        }
+        unlock_fn(mutex);
+    }
+    drop(held);
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    for (button, text) in notes {
+        if SAID.fetch_or(button, Ordering::Relaxed) & button == 0 {
+            tracing::info!("intimacy/focus: {text}");
+        }
+    }
+}
+
+/// A button, the control its row is drawn with, and the game's own controls known to be on it: `(id, flag)`.
+type OnButton = (u32, Option<(u16, u8)>, Vec<(u16, u8)>);
+
+unsafe fn control_id(b: usize, name: &str) -> Option<(u16, u8)> {
+    let hash_to_input: unsafe extern "win64" fn(usize, *mut [u8; 4], u32) = unsafe { std::mem::transmute(b + RVA_CTRL_HASH_TO_INPUT) };
+    let mut out = [0u8; 4];
+    unsafe { hash_to_input(b + RVA_G_CONTROL_INPUT_MAP, &mut out, crate::math::joaat32(name)) };
+    let id = u16::from_le_bytes([out[0], out[1]]);
+    (id != 0 && out[2] != 0).then_some((id, out[2]))
+}
+
+unsafe fn names_on(b: usize, mask: u32) -> Vec<OnButton> {
+    (0..18)
+        .map(|i| 1u32 << i)
+        .filter(|bit| mask & bit != 0)
+        .map(|button| {
+            let names = crate::prompt::pad_btn_input_candidates(button);
+            let row = names.first().and_then(|n| unsafe { control_id(b, n) });
+            // Not the other ones made for prompts and menus.
+            let own = |n: &&&str| !n.starts_with("INPUT_FRONTEND") && !n.starts_with("INPUT_CONTEXT");
+            (button, row, names.iter().skip(1).filter(own).filter_map(|n| unsafe { control_id(b, n) }).collect())
+        })
+        .collect()
+}
+
+/// The entries to switch off. Under the map's lock.
+unsafe fn controls_on(map: usize, table: usize, named: &[OnButton], notes: &mut Vec<(u32, String)>) -> Vec<usize> {
+    let b = base();
+    let get_entry: unsafe extern "win64" fn(usize, u8, u16, u8) -> usize = unsafe { std::mem::transmute(b + RVA_CTRL_GET_ENTRY) };
+    let slot = unsafe { rd::<u8>(map + 0x2785) }.unwrap_or(0);
+    let count = unsafe { rd::<u32>(map + 0x44) }.filter(|&n| n <= 0x800).unwrap_or(0) as usize;
+    let entry = |c: (u16, u8)| Some(unsafe { get_entry(table, slot, c.0, c.1) }).filter(|&e| is_valid_ptr(e));
+    let rows: Vec<usize> = named.iter().filter_map(|n| entry(n.1?)).collect();
+    let mut all = Vec::new();
+    for (button, row, others) in named {
+        let known: Vec<usize> = others.iter().filter_map(|&c| entry(c)).collect();
+        let param = row.and_then(entry).and_then(|e| unsafe { pad_param_of(e) });
+        let read: Vec<usize> = param.map_or(Vec::new(), |p| {
+            (0..count).map(|i| table + i * CTRL_ENTRY_SIZE).filter(|&e| unsafe { pad_params(e) }.any(|q| q == p)).collect()
+        });
+        let ok = !read.is_empty() && read.len() <= MAX_ON_BUTTON;
+        let agree = param.is_some_and(|p| known.iter().any(|&e| unsafe { pad_params(e) }.any(|q| q == p)));
+        let ids: Vec<String> = read.iter().take(MAX_ON_BUTTON).map(|&e| format!("{:#x}", unsafe { rd::<u16>(e + CTRL_ENTRY_ID) }.unwrap_or(0))).collect();
+        notes.push((
+            *button,
+            format!(
+                "pad button {} (param {param:x?}): the game's own use of it is held back while its row is on screen: {} ({} read, {} known by name, agree={agree}; ids [{}])",
+                crate::keybinds::pad_btn_to_name(*button),
+                if ok { "every control on it" } else { "only the ones known by name" },
+                read.len(),
+                known.len(),
+                ids.join(" ")
+            ),
+        ));
+        for e in known.into_iter().chain(if ok { read } else { Vec::new() }) {
+            // A row that is there keeps the control it is drawn with.
+            if !rows.contains(&e) && !all.contains(&e) {
+                all.push(e);
+            }
+        }
+    }
+    all
+}
+
+/// Writes down once which pad button the game has its own lock-on options on, next to `rows` of the mod, and warns if
+/// Greet or Antagonize is on one of them.
+pub unsafe fn log_lock_on_buttons(rows: [u32; 3]) {
+    let b = base();
+    let map = b + RVA_G_CONTROL_INPUT_MAP;
+    let Some(table) = (unsafe { rd::<usize>(map + 0x48) }).filter(|&t| b != 0 && is_valid_ptr(t)) else { return };
+    const NAMES: [&str; 14] = [
+        "INPUT_INTERACT_LOCKON_POS", "INPUT_INTERACT_LOCKON_NEG", "INPUT_INTERACT_LOCKON_ROB", "INPUT_INTERACT_LOCKON_Y", "INPUT_INTERACT_LOCKON",
+        "INPUT_ENTER", "INPUT_COVER", "INPUT_OPEN_WHEEL_MENU", "INPUT_JUMP", "INPUT_SPRINT", "INPUT_LOOK_BEHIND", "INPUT_ATTACK", "INPUT_AIM",
+        "INPUT_MELEE_ATTACK_LIGHT",
+    ];
+    let get_entry: unsafe extern "win64" fn(usize, u8, u16, u8) -> usize = unsafe { std::mem::transmute(b + RVA_CTRL_GET_ENTRY) };
+    let slot = unsafe { rd::<u8>(map + 0x2785) }.unwrap_or(0);
+    let params = |name: &str| -> Vec<u32> {
+        let Some((id, flag)) = (unsafe { control_id(b, name) }) else { return Vec::new() };
+        let entry = unsafe { get_entry(table, slot, id, flag) };
+        if is_valid_ptr(entry) { unsafe { pad_params(entry) }.collect() } else { Vec::new() }
+    };
+    let ours = rows.map(|r| crate::prompt::pad_btn_input_candidates(r).first().map_or(Vec::new(), |n| params(n)));
+    let found = NAMES.map(|n| (n, params(n)));
+    let text: Vec<String> = found.iter().map(|(n, p)| format!("{}={p:x?}", n.trim_start_matches("INPUT_"))).collect();
+    tracing::info!("intimacy/focus: pad buttons as the game has them: rows {ours:x?}; {}", text.join(" "));
+    for (name, p) in &found[..2] {
+        if p.iter().any(|p| ours.iter().flatten().any(|o| o == p)) {
+            tracing::warn!("intimacy/focus: {name} is on the same pad button as a row of the mod: choose another one in VISF Settings");
+        }
     }
 }
 
@@ -5672,7 +6105,8 @@ pub unsafe fn task_turn_ped_to_face_entity_locked(
     let Some(ped_ref) = (unsafe { entity_to_ref16_locked(ped) }) else {
         return false;
     };
-    let safe_ms = duration_ms.clamp(500, 120_000);
+    // Fork: -1 (no limit) goes through as it is.
+    let safe_ms = if duration_ms == -1 { -1 } else { duration_ms.clamp(500, 120_000) };
     let f: unsafe extern "win64" fn(*const EntityRef16, usize, i32) =
         unsafe { std::mem::transmute(b + RVA_TASK_TURN_PED_TO_FACE_ENTITY) };
     unsafe { f(&ped_ref, target_ent, safe_ms) };

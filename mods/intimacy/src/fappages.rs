@@ -109,7 +109,7 @@ const TEX_CONTACT_LUCIA_AVATAR: u64 = 0x36EE_9397_EF89_C669;
 // Verified Native TiledTextureId Hashes (`the Xbox title\data\ttdb\ui\ttdb_ui.ttpf`, MurmurHash3_x64 ns=2)
 // =================================================================================================
 
-const TEX_APP_ICON_FAPPAGES: u64 = 0x13F9_A5AA_F101_67D0; // 128x128 custom Vice City "FP" + heart icon (unused `APP_ICON_GROUP_MESSENGER` slot)
+pub(crate) const TEX_APP_ICON_FAPPAGES: u64 = 0x13F9_A5AA_F101_67D0; // 128x128 custom Vice City "FP" + heart icon (unused `APP_ICON_GROUP_MESSENGER` slot)
 const TEX_APP_ICON_DATING_SMALL: u64 = TEX_APP_ICON_FAPPAGES; // use custom "FP" badge inside Fappages listings/articles too
 const TEX_CONTACT_VICKI: u64 = 0x9FA9_6A34_6534_3C0D; // 128x128 `CONTACT_VICKI`
 const TEX_CONTACT_NICOLE: u64 = 0xB6F5_7F01_60FD_16FC; // 128x128 `CONTACT_NICOLE`
@@ -2422,7 +2422,11 @@ pub unsafe extern "win64" fn hook_ui_datamodel_push_prop(
 /// Injects our native Fappages `app_tile` at the end of `UiHomeScreenApp._homeScreenDynamicAppList`.
 pub unsafe fn inject_homescreen_tile(b: usize, creator: usize, container: usize) {
     TILE_FOCUSED.store(false, Ordering::Release);
+    // Registers the app's data here (UI thread) also when VISE draws the tile: opening needs it.
     if !should_expose_fappages() || !ensure_registered_ui_thread() {
+        return;
+    }
+    if crate::vise_phone::place(crate::vise_phone::App::Fappages) != crate::vise_phone::Place::Native {
         return;
     }
     let count_before = unsafe { rd::<u32>(container + 0x16C).unwrap_or(0) };
@@ -2580,6 +2584,31 @@ fn classify_feed_event(event_hash: u32, hash_param: u32, focused_idx: usize) -> 
     FeedAction::Ignore
 }
 
+fn open_feed() -> bool {
+    TILE_FOCUSED.store(false, Ordering::Release);
+    set_custom_home_banner(None);
+    FOCUSED_AD_IDX.store(0, Ordering::Release);
+    load_ad_into_details(0);
+    apply_stock_news_overrides(true);
+    VIEW_STATE.store(FappagesView::Feed as u8, Ordering::Release);
+    let ok = request_cellphone_transition(TRANS_TO_APP_NEWS);
+    tracing::info!("intimacy/fappages: launched Fappages Backpage feed via to_app_news (ok={ok})");
+    ok
+}
+
+/// Fork: the player opened Fappages from VISE's home screen page.
+pub fn open_from_vise() {
+    if !should_expose_fappages() || is_open() || crate::pester::is_open() || !REGISTERED.load(Ordering::Acquire) {
+        tracing::warn!("intimacy/fappages: VISE tile pressed, but Fappages cannot open now");
+        return;
+    }
+    // The press that opened the app must not also open the first ad.
+    BACK_RETURNED_AT_MS.store(crate::now_ms(), Ordering::Release);
+    if !open_feed() {
+        close_fappages_state();
+    }
+}
+
 /// Handles `CELLPHONE` channel `UIScriptEvent`s for Fappages home tile + feed + ad detail.
 /// Returns `true` if the event was consumed by Fappages (caller should NOT pass it to vanilla).
 pub fn handle_cellphone_event(event_hash: u32, hash_param: u32) -> bool {
@@ -2614,14 +2643,7 @@ pub fn handle_cellphone_event(event_hash: u32, hash_param: u32) -> bool {
         let is_direct_click = event_hash == EV_TYPE_ITEM_SELECTED && hash_param == FAPPAGES_APP_ID;
         if (is_launch && TILE_FOCUSED.load(Ordering::Acquire)) || is_direct_click {
             if ensure_registered_ui_thread() {
-                TILE_FOCUSED.store(false, Ordering::Release);
-                set_custom_home_banner(None);
-                FOCUSED_AD_IDX.store(0, Ordering::Release);
-                load_ad_into_details(0);
-                apply_stock_news_overrides(true);
-                VIEW_STATE.store(FappagesView::Feed as u8, Ordering::Release);
-                let ok = request_cellphone_transition(TRANS_TO_APP_NEWS);
-                tracing::info!("intimacy/fappages: launched Fappages Backpage feed via to_app_news (ok={ok})");
+                open_feed();
                 return true;
             }
         }

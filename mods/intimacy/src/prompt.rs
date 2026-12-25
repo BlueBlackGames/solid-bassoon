@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::gamepad;
 use crate::keybinds::PadBind;
 use crate::math::joaat32 as joaat;
-use crate::rva::{BASE, check_bytes, detect_external_detour_kind, is_valid_ptr, rd};
+use crate::rva::{BASE, check_bytes, detect_external_detour_kind, is_valid_ptr, mission_flag, rd};
 
 // Verified game_scarlett_master.exe (1.0.2.1) CUiPrompt RVAs & prologues (live-proven in `mod-burglary`).
 const RVA_PROMPT_SYSTEM_PTR: usize = 0x09E2_5800;
@@ -98,6 +98,12 @@ const PROMPT_ID_ESCORT_PRIMARY: u64 = 0x0000_0000_BEBE_5207;
 const PROMPT_ID_ESCORT_SECONDARY: u64 = 0x0000_0000_BEBE_5208;
 const PROMPT_ID_ESCORT_CANCEL: u64 = 0x0000_0000_BEBE_5209;
 const PROMPT_ID_FLIRT: u64 = 0x0000_0000_BEBE_520A;
+/// Fork: scene controls. Never polled.
+/// Fork: the rows on whoever the player focuses.
+const PROMPT_ID_FOCUS: [u64; 3] = [0x0000_0000_BEBE_520E, 0x0000_0000_BEBE_5210, 0x0000_0000_BEBE_520F];
+/// Fork: the rows inside a parked car: two seats, then two ways and "Back".
+const PROMPT_ID_CAR_ROWS: [u64; 5] = [0xBEBE_5211, 0xBEBE_5212, 0xBEBE_5213, 0xBEBE_5214, 0xBEBE_5215];
+const PROMPT_ID_SCENE: [u64; 3] = [0x0000_0000_BEBE_520B, 0x0000_0000_BEBE_520C, 0x0000_0000_BEBE_520D];
 
 const UIPROMPT_SIZE: usize = 0xD00;
 /// `CUiPrompt::m_controls` (`ControlEntry[4]` at `+0x30..+0x3F`, `count: i32` at `+0x40`),
@@ -108,6 +114,19 @@ const UIPROMPT_TEXT_OFF: usize = 0xB50;
 const UIPROMPT_DIRTY_OFF: usize = 0x124;
 /// `CUiPrompt::m_sortOrder` (`i32`), cached by `FillHudData` (`0x14047E55C`); set to `0x7FFF_FFFF` to force recompute.
 const UIPROMPT_SORT_ORDER_CACHE_OFF: usize = 0xBF8;
+/// Fork: `f32`, what the game compares when two prompts want the same physical button (`0x006F_A050`): the lower one is
+/// not drawn, for reason 3. The game works it out (`0x006F_A110`) except for prompts with `TYPE_NO_CONTROL_CHECK`, which
+/// keep what is written here, 0 at first: a row with that type loses to anything on its button.
+const UIPROMPT_SCORE_OFF: usize = 0x58;
+const SCORE_FIRST: f32 = 1.0e6;
+/// The prompts the game knows: `[usize]` and `u16`.
+const PROMPT_SYSTEM_LIST_OFF: usize = 0x118;
+const PROMPT_SYSTEM_COUNT_OFF: usize = 0x120;
+/// The mode that `UI_PROMPT_SET_HOLD_MODE` gives a prompt: it fills the ring round the key while that is down.
+const VT_HOLD_MODE: usize = 0x061A_5200;
+const HOLD_MODE_SINCE_OFF: usize = 0x30;
+const HOLD_MODE_MS_OFF: usize = 0x38;
+const HOLD_MODE_STATE_OFF: usize = 0x50;
 /// `CUiPrompt::m_explicitSortOrder` (`i32`), read by `FillHudData` (`0x14047E651`) when `[prompt + 0xC04] == 1`.
 const UIPROMPT_EXPLICIT_ORDER_OFF: usize = 0xC00;
 /// `CUiPrompt::m_useExplicitSortOrder` (`u8`), checked (`== 1`) by `FillHudData` (`0x14047E5FC`).
@@ -136,6 +155,21 @@ const FLAG_SCRIPT: u32 = 1;
 /// in the same physical-button bucket while still competing against and evicting conflicting vanilla prompts.
 const FLAG_ALLOW_CONCURRENT_MODES: u32 = 13;
 const FLAG_IGNORE_DISABLED_CONTROL: u32 = 61;
+/// Fork: "Send Home" is drawn as it is, so it gets no type until the game says that its control is off.
+const FOCUS_TYPES: [&[u32]; 3] = [&[TYPE_NO_CONTROL_CHECK], &[TYPE_NO_CONTROL_CHECK], &[]];
+/// Looks in a row without being drawn before `TYPE_ALWAYS`.
+const LOOKS_BEFORE_ALWAYS: u8 = 4;
+/// Fork: the game hides other prompts while the player is locked on to somebody.
+const FLAGS_LOCK_ON: [u32; 3] = [14, 17, 18];
+/// Fork: the 64 flags, and why the game does not draw the prompt (0: it does).
+const UIPROMPT_FLAGS_OFF: usize = 0xC0;
+const UIPROMPT_HIDDEN_WHY_OFF: usize = 0xBD8;
+/// Fork: one bit per type, what `_UI_PROMPT_SET_TYPE` sets. The game reads it each time it decides on a prompt.
+const UIPROMPT_TYPES_OFF: usize = 0xC60;
+/// Drawn although its control is not in use now. Nothing else is skipped.
+const TYPE_NO_CONTROL_CHECK: u32 = 17;
+/// Drawn whatever the game thinks of it, so only on screen while this mod is sure of the moment.
+const TYPE_ALWAYS: u32 = 18;
 
 #[repr(C, align(16))]
 struct AlignedPromptParams {
@@ -188,17 +222,51 @@ struct PromptSlot {
     ctrl_count: u8,
     /// True when `[ptr + 0x30]` enforces the player's full `PadBind`.
     pad_matched: bool,
+    /// Fork: only drawn as `TYPE_ALWAYS`. It has that type while it is on screen, and never otherwise.
+    always: bool,
+    /// Fork: what has been done so that it wins its button: 0 nothing, 1 it goes first, 2 with the other control of the
+    /// same key too, 3 nothing helped.
+    first: u8,
+    /// Written down who had the button.
+    won: bool,
+    /// The game fills the ring round its key.
+    ring: bool,
 }
 
 struct PromptManager {
     init_attempted: bool,
     prologues_ok: bool,
     slots: [PromptSlot; 10],
+    /// Fork: made the first time the scene controls are shown, so with that switch off nothing is added.
+    scene_created: bool,
+    scene: [PromptSlot; 3],
+    focus: [PromptSlot; 3],
+    /// Fork: like `scene`, only made when they are first wanted.
+    car: [PromptSlot; 5],
 }
 
 impl PromptManager {
     const fn new() -> Self {
+        const SCENE_SLOT: PromptSlot = PromptSlot {
+            ptr: 0,
+            visible: false,
+            prev_pressed: false,
+            armed_release: false,
+            last_text: String::new(),
+            last_pad_bind: None,
+            shared_control: false,
+            ctrl_count: 1,
+            pad_matched: true,
+            always: false,
+            first: 0,
+            won: false,
+            ring: false,
+        };
         Self {
+            scene_created: false,
+            scene: [SCENE_SLOT; 3],
+            focus: [SCENE_SLOT; 3],
+            car: [SCENE_SLOT; 5],
             init_attempted: false,
             prologues_ok: false,
             slots: [
@@ -212,6 +280,10 @@ impl PromptManager {
                     shared_control: false,
                     ctrl_count: 1,
                     pad_matched: true,
+                    always: false,
+                    first: 0,
+                    won: false,
+                    ring: false,
                 },
                 PromptSlot {
                     ptr: 0,
@@ -223,6 +295,10 @@ impl PromptManager {
                     shared_control: false,
                     ctrl_count: 1,
                     pad_matched: true,
+                    always: false,
+                    first: 0,
+                    won: false,
+                    ring: false,
                 },
                 PromptSlot {
                     ptr: 0,
@@ -234,6 +310,10 @@ impl PromptManager {
                     shared_control: false,
                     ctrl_count: 1,
                     pad_matched: true,
+                    always: false,
+                    first: 0,
+                    won: false,
+                    ring: false,
                 },
                 PromptSlot {
                     ptr: 0,
@@ -245,6 +325,10 @@ impl PromptManager {
                     shared_control: false,
                     ctrl_count: 1,
                     pad_matched: true,
+                    always: false,
+                    first: 0,
+                    won: false,
+                    ring: false,
                 },
                 PromptSlot {
                     ptr: 0,
@@ -256,6 +340,10 @@ impl PromptManager {
                     shared_control: false,
                     ctrl_count: 1,
                     pad_matched: true,
+                    always: false,
+                    first: 0,
+                    won: false,
+                    ring: false,
                 },
                 PromptSlot {
                     ptr: 0,
@@ -267,6 +355,10 @@ impl PromptManager {
                     shared_control: false,
                     ctrl_count: 1,
                     pad_matched: true,
+                    always: false,
+                    first: 0,
+                    won: false,
+                    ring: false,
                 },
                 PromptSlot {
                     ptr: 0,
@@ -278,6 +370,10 @@ impl PromptManager {
                     shared_control: false,
                     ctrl_count: 1,
                     pad_matched: true,
+                    always: false,
+                    first: 0,
+                    won: false,
+                    ring: false,
                 },
                 PromptSlot {
                     ptr: 0,
@@ -289,6 +385,10 @@ impl PromptManager {
                     shared_control: false,
                     ctrl_count: 1,
                     pad_matched: true,
+                    always: false,
+                    first: 0,
+                    won: false,
+                    ring: false,
                 },
                 PromptSlot {
                     ptr: 0,
@@ -300,6 +400,10 @@ impl PromptManager {
                     shared_control: false,
                     ctrl_count: 1,
                     pad_matched: true,
+                    always: false,
+                    first: 0,
+                    won: false,
+                    ring: false,
                 },
                 PromptSlot {
                     ptr: 0,
@@ -311,6 +415,10 @@ impl PromptManager {
                     shared_control: false,
                     ctrl_count: 1,
                     pad_matched: true,
+                    always: false,
+                    first: 0,
+                    won: false,
+                    ring: false,
                 },
             ],
         }
@@ -412,11 +520,25 @@ unsafe fn create_and_register_slot(
     initial_label: &str,
     explicit_sort_order: Option<i32>,
 ) -> usize {
-    let Some((ctrl_name, input_id, input_flag)) = (unsafe { resolve_control_input(base, candidates) }) else {
+    let Some(control) = (unsafe { resolve_control_input(base, candidates) }) else {
         tracing::warn!("intimacy::prompt: failed to resolve control input for slot {unique_id:#x}");
         return 0;
     };
+    unsafe { register_slot(base, sys, unique_id, control, initial_label, explicit_sort_order, &[], &[], false) }
+}
 
+/// Everything the prompt needs is set before it is registered. Fork: `flags`, `types`, and whether it is on from the start.
+unsafe fn register_slot(
+    base: usize,
+    sys: usize,
+    unique_id: u64,
+    (ctrl_name, input_id, input_flag): (&'static str, u16, u8),
+    initial_label: &str,
+    explicit_sort_order: Option<i32>,
+    flags: &[u32],
+    types: &[u32],
+    shown: bool,
+) -> usize {
     let rage_alloc: unsafe extern "win64" fn(usize) -> usize =
         unsafe { std::mem::transmute(base + RVA_RAGE_ALLOC) };
     let prompt = unsafe { rage_alloc(UIPROMPT_SIZE) };
@@ -442,9 +564,15 @@ unsafe fn create_and_register_slot(
     unsafe {
         params_ctor(&mut params);
         prompt_ctor(prompt, &params);
-        set_prompt_flag(base, prompt, FLAG_VISIBLE, false);
+        set_prompt_flag(base, prompt, FLAG_VISIBLE, shown);
         set_prompt_flag(base, prompt, FLAG_SCRIPT, true);
         set_prompt_flag(base, prompt, FLAG_IGNORE_DISABLED_CONTROL, true);
+        for &f in flags {
+            set_prompt_flag(base, prompt, f, true);
+        }
+        for &t in types {
+            set_type(prompt, t, true);
+        }
         set_id(prompt, unique_id);
         set_std_mode(prompt);
         let ctrl_idx = add_ctrl(prompt, input_id, input_flag);
@@ -454,7 +582,7 @@ unsafe fn create_and_register_slot(
             std::ptr::write_volatile((prompt + UIPROMPT_SORT_ORDER_CACHE_OFF) as *mut i32, SORT_ORDER_UNSET);
         }
         set_prompt_text_cstr(base, prompt, initial_label);
-        set_prompt_enabled(base, prompt, false);
+        set_prompt_enabled(base, prompt, shown);
         register(sys, prompt);
 
         tracing::info!(
@@ -566,6 +694,16 @@ fn ensure_initialized(mgr: &mut PromptManager, base: usize) -> bool {
     ok
 }
 
+/// Fork: gives a prompt a type or takes it away.
+unsafe fn set_type(prompt: usize, t: u32, on: bool) {
+    let types = unsafe { &*((prompt + UIPROMPT_TYPES_OFF) as *const std::sync::atomic::AtomicU32) };
+    if on {
+        types.fetch_or(1 << t, Ordering::AcqRel);
+    } else {
+        types.fetch_and(!(1 << t), Ordering::AcqRel);
+    }
+}
+
 fn apply_slot(base: usize, slot: &mut PromptSlot, text: Option<&str>) {
     if slot.ptr == 0 {
         return;
@@ -615,7 +753,7 @@ fn step_slot_latch(prev_pressed: &mut bool, armed_release: &mut bool, down: bool
     edge
 }
 
-fn pad_btn_input_candidates(btn: u32) -> &'static [&'static str] {
+pub(crate) fn pad_btn_input_candidates(btn: u32) -> &'static [&'static str] {
     match btn {
         gamepad::BTN_A => &["INPUT_CONTEXT_A", "INPUT_FRONTEND_ACCEPT", "INPUT_SPRINT"],
         gamepad::BTN_B => &["INPUT_CONTEXT_B", "INPUT_FRONTEND_CANCEL", "INPUT_MELEE_ATTACK_LIGHT"],
@@ -686,7 +824,8 @@ unsafe fn sync_slot_controls(
                 matched = false;
             }
         }
-        if let Some(c) = unsafe { resolve_control_by_names(base, pad_btn_input_candidates(pad_bind.button)) } {
+        let names = pad_btn_input_candidates(pad_bind.button);
+        if let Some(c) = unsafe { resolve_control_by_names(base, names) } {
             resolved.push(c);
         } else {
             matched = false;
@@ -758,6 +897,11 @@ unsafe fn sync_slot_controls(
         pad_bind.format_ini(),
         slot_mask != 0
     );
+    if slot.first != 0 {
+        // Another key: that one may be free.
+        unsafe { std::ptr::write_volatile((slot.ptr + UIPROMPT_SCORE_OFF) as *mut f32, 0.0) };
+        (slot.first, slot.won) = (0, false);
+    }
     slot.last_pad_bind = Some(pad_bind);
     slot.shared_control = allow_shared;
     slot.ctrl_count = resolved.len().min(4) as u8;
@@ -1123,6 +1267,566 @@ pub fn reset_flirt_latch() {
     if let Ok(mut mgr) = PROMPTS.try_lock() {
         mgr.slots[9].prev_pressed = false;
         mgr.slots[9].armed_release = false;
+    }
+}
+
+/// Fork: shows the scene controls in `hints`, or hides them all with `None`. They have their own prompts,
+/// apart from `slots[0..=9]`. Returns how many are visible, or `None` when the prompt lock was busy and
+/// the caller must try again. Must be called under `RVA_NATIVES_LOCK`.
+pub fn set_scene_hints(hints: Option<&[Option<crate::scene_prompts::Hint>; 3]>) -> Option<usize> {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return Some(0);
+    }
+    let mut mgr = PROMPTS.try_lock().ok()?;
+    let Some(hints) = hints else {
+        for slot in &mut mgr.scene {
+            apply_slot(base, slot, None);
+        }
+        return Some(0);
+    };
+    if !ensure_initialized(&mut mgr, base) {
+        return Some(0);
+    }
+    if !mgr.scene_created {
+        let Some(sys) = get_prompt_system(base) else { return Some(0) };
+        mgr.scene_created = true;
+        const FIRST: [&[(&str, u32)]; 3] = [CAR_SECONDARY_B_HASHES, PRIMARY_Y_HASHES, SECONDARY_X_HASHES];
+        for (i, slot) in mgr.scene.iter_mut().enumerate() {
+            slot.ptr = unsafe {
+                create_and_register_slot(base, sys, PROMPT_ID_SCENE[i], FIRST[i], "Scene", Some(i as i32))
+            };
+        }
+    }
+    for (i, (slot, hint)) in mgr.scene.iter_mut().zip(hints).enumerate() {
+        let Some(hint) = hint else {
+            apply_slot(base, slot, None);
+            continue;
+        };
+        unsafe { sync_slot_controls(base, slot, 10 + i, PadBind::single(hint.button), false) };
+        // Without its own button it would show another one's icon.
+        let text = (slot.pad_matched && slot.last_pad_bind.is_some()).then_some(hint.text.as_str());
+        apply_slot(base, slot, text);
+    }
+    Some(mgr.scene.iter().filter(|s| s.visible).count())
+}
+
+/// Fork: what became of one of the focus rows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Row {
+    /// Asked for. Whether the game draws it is `why`: 0 it does, anything else is its reason not to.
+    pub on: bool,
+    pub why: u8,
+    pub flags: u64,
+    pub control: u16,
+    pub types: u32,
+    /// Its place in the game's list, once drawn.
+    pub place: i32,
+}
+
+fn focus_row(slot: &PromptSlot) -> Row {
+    let on = slot.visible && slot.ptr != 0;
+    let at = |off| on.then_some(slot.ptr + off);
+    Row {
+        on,
+        why: at(UIPROMPT_HIDDEN_WHY_OFF).and_then(|p| unsafe { rd::<u8>(p) }).unwrap_or(0xFF),
+        flags: at(UIPROMPT_FLAGS_OFF).and_then(|p| unsafe { rd::<u64>(p) }).unwrap_or(0),
+        control: at(UIPROMPT_CONTROLS_OFF).and_then(|p| unsafe { rd::<u16>(p) }).unwrap_or(0),
+        types: at(UIPROMPT_TYPES_OFF).and_then(|p| unsafe { rd::<u32>(p) }).unwrap_or(0),
+        place: at(UIPROMPT_SORT_ORDER_CACHE_OFF).and_then(|p| unsafe { rd::<i32>(p) }).unwrap_or(SORT_ORDER_UNSET),
+    }
+}
+
+/// The game's reasons not to draw a prompt, as far as they are known.
+pub fn why_hidden(why: u8) -> &'static str {
+    match why {
+        0 => "drawn",
+        1 | 2 => "not registered yet",
+        3 | 36 => "another option has its button",
+        9 | 10 => "left out by the game's prompt filter",
+        12 => "input is off",
+        13 => "its control is not in use right now",
+        16 | 38 => "out of range",
+        19 => "switched off",
+        33 => "waiting for its picture",
+        34 => "not in the group on screen",
+        39 => "its control is switched off",
+        _ => "not known",
+    }
+}
+
+/// Fork: shows the rows on whoever the player focuses, `(text, button)` each, or hides them. `None` when the
+/// prompt lock was busy. Must be called under `RVA_NATIVES_LOCK`.
+///
+/// Fork 5 registered its row with another control and set the flags and its own control afterwards; it only
+/// showed once the lock-on was over. In the two mods whose rows do show, all of it is set before.
+pub fn set_focus_prompts(want: [Option<(&str, u32)>; 3]) -> Option<[Row; 3]> {
+    const NONE: Row = Row { on: false, why: 0xFF, flags: 0, control: 0, types: 0, place: SORT_ORDER_UNSET };
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return Some([NONE; 3]);
+    }
+    let mut mgr = PROMPTS.try_lock().ok()?;
+    if want.iter().any(|w| w.is_some()) && !ensure_initialized(&mut mgr, base) {
+        return Some([NONE; 3]);
+    }
+    for (i, want) in want.into_iter().enumerate() {
+        let slot = &mut mgr.focus[i];
+        // Never of that type while it is not wanted, or while it is not known that no mission is on.
+        let always = slot.always && want.is_some() && mission_flag() == Some(false);
+        if slot.ptr != 0 && !always {
+            unsafe { set_type(slot.ptr, TYPE_ALWAYS, false) };
+        }
+        let Some((text, button)) = want else {
+            apply_slot(base, slot, None);
+            continue;
+        };
+        if slot.ptr == 0 {
+            let Some(sys) = get_prompt_system(base) else { continue };
+            // Without its own button it would show another key's icon.
+            let Some(control) = (unsafe { resolve_control_by_names(base, pad_btn_input_candidates(button)) }) else { continue };
+            slot.ptr = unsafe { register_slot(base, sys, PROMPT_ID_FOCUS[i], control, text, None, &FLAGS_LOCK_ON, FOCUS_TYPES[i], true) };
+            if slot.ptr != 0 {
+                slot.visible = true;
+                slot.last_text = text.to_owned();
+                slot.last_pad_bind = Some(PadBind::single(button));
+            }
+            continue;
+        }
+        unsafe { sync_slot_controls(base, slot, 13 + i, PadBind::single(button), false) };
+        let text = (slot.pad_matched && slot.last_pad_bind.is_some()).then_some(text);
+        apply_slot(base, slot, text);
+        if always && slot.visible {
+            unsafe { set_type(slot.ptr, TYPE_ALWAYS, true) };
+        }
+    }
+    Some([0, 1, 2].map(|i| focus_row(&mgr.focus[i])))
+}
+
+/// Whether the game draws focus row `i` now. `None` when that cannot be told.
+pub fn focus_drawn(i: usize) -> Option<bool> {
+    let m = PROMPTS.try_lock().ok()?;
+    let row = focus_row(&m.focus[i]);
+    Some(row.on && row.why == 0)
+}
+
+/// Focus row `i` was not drawn. Tells the game to pass over the control's state if that is why, or, when that
+/// did not help for `looks` looks, over everything. Says which, when something changed.
+pub fn help_focus_row(i: usize, row: Row, looks: u8) -> Option<&'static str> {
+    let mut m = PROMPTS.try_lock().ok()?;
+    let slot = &mut m.focus[i];
+    if slot.ptr == 0 || !slot.visible {
+        return None;
+    }
+    if row.why == 0 {
+        note_won(slot);
+        return None;
+    }
+    if i < 2 && crate::focus::direct() && matches!(row.why, 3 | 36) {
+        return win_button(slot, looks);
+    }
+    if row.types & 1 << TYPE_NO_CONTROL_CHECK == 0 {
+        // Only for a control that is off. Any other reason is the game's own.
+        if !matches!(row.why, 12 | 13 | 39) {
+            return None;
+        }
+        unsafe { set_type(slot.ptr, TYPE_NO_CONTROL_CHECK, true) };
+        return Some("its control's state is not looked at any more (type 17)");
+    }
+    if looks < LOOKS_BEFORE_ALWAYS || slot.always || mission_flag() != Some(false) {
+        return None;
+    }
+    slot.always = true;
+    unsafe { set_type(slot.ptr, TYPE_ALWAYS, true) };
+    Some("from now on it is drawn without the game's checks while it is on offer (type 18)")
+}
+
+/// The text of a prompt, for the log.
+fn text_of(prompt: usize) -> String {
+    let at = prompt + UIPROMPT_TEXT_OFF;
+    // Short ones are kept in place, and the last byte says so.
+    let inline = unsafe { rd::<u8>(at + 0xF) }.is_some_and(|b| b & 0x80 != 0);
+    let from = if inline { at } else { unsafe { rd::<usize>(at) }.unwrap_or(0) };
+    if !is_valid_ptr(from) {
+        return "?".to_owned();
+    }
+    (0..if inline { 15 } else { 48 })
+        .map_while(|i| unsafe { rd::<u8>(from + i) }.filter(|&b| b != 0))
+        .map(|b| if (0x20..0x7F).contains(&b) { b as char } else { '.' })
+        .collect()
+}
+
+/// Writes down the game's options that are drawn, or that lost their button, `why`. At most `RIVAL_LINES` a session.
+fn log_others(base: usize, ours: usize, when: &str, why: &[u8]) {
+    const RIVAL_LINES: u32 = 30;
+    static LINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let Some(sys) = get_prompt_system(base) else { return };
+    let list = unsafe { rd::<usize>(sys + PROMPT_SYSTEM_LIST_OFF) }.unwrap_or(0);
+    let count = unsafe { rd::<u16>(sys + PROMPT_SYSTEM_COUNT_OFF) }.unwrap_or(0).min(256) as usize;
+    if !is_valid_ptr(list) {
+        return;
+    }
+    for i in 0..count {
+        let Some(p) = unsafe { rd::<usize>(list + i * 8) }.filter(|&p| is_valid_ptr(p) && p != ours) else { continue };
+        let on = unsafe { rd::<u64>(p + UIPROMPT_FLAGS_OFF) }.is_some_and(|f| f & 1 << FLAG_VISIBLE != 0);
+        let reason = unsafe { rd::<u8>(p + UIPROMPT_HIDDEN_WHY_OFF) }.unwrap_or(0xFF);
+        if !on || !why.contains(&reason) || LINES.fetch_add(1, Ordering::Relaxed) >= RIVAL_LINES {
+            continue;
+        }
+        tracing::info!(
+            "intimacy/prompt: {when}: '{}' control={:#x} score={:.1} reason={reason}",
+            text_of(p),
+            unsafe { rd::<u16>(p + UIPROMPT_CONTROLS_OFF) }.unwrap_or(0),
+            unsafe { rd::<f32>(p + UIPROMPT_SCORE_OFF) }.unwrap_or(0.0),
+        );
+    }
+}
+
+fn note_won(slot: &mut PromptSlot) {
+    if slot.first != 0 && !slot.won {
+        slot.won = true;
+        log_others(BASE.load(Ordering::Acquire), slot.ptr, "gave its button to a row of the mod", &[3, 36]);
+    }
+}
+
+/// Another prompt has the row's button. It goes first from now on; if that is not enough, with the other control that
+/// is on the same key. Says what was done.
+fn win_button(slot: &mut PromptSlot, looks: u8) -> Option<&'static str> {
+    let base = BASE.load(Ordering::Acquire);
+    match slot.first {
+        0 => log_others(base, slot.ptr, "on screen with a row that lost its button", &[0]),
+        1 | 2 if looks >= 3 => {}
+        _ => return None,
+    }
+    slot.first += 1;
+    let button = slot.last_pad_bind.map_or(0, |b| b.button);
+    let names = pad_btn_input_candidates(button);
+    unsafe {
+        set_type(slot.ptr, TYPE_NO_CONTROL_CHECK, true);
+        std::ptr::write_volatile((slot.ptr + UIPROMPT_SCORE_OFF) as *mut f32, SCORE_FIRST);
+        if slot.first == 2
+            && let Some((_, id, flag)) = names.get(1..).and_then(|n| resolve_control_by_names(base, n))
+        {
+            let entry = (slot.ptr + UIPROMPT_CONTROLS_OFF) as *mut u8;
+            std::ptr::write_unaligned(entry as *mut u16, id);
+            *entry.add(2) = flag;
+        }
+        // Has the game decide on the buttons again.
+        let rt = (slot.ptr + UIPROMPT_RUNTIME_FLAGS_OFF) as *mut u8;
+        std::ptr::write_volatile(rt, std::ptr::read_volatile(rt) | UIPROMPT_RUNTIME_FLAG_DIRTY_BUCKETS);
+        *((slot.ptr + UIPROMPT_DIRTY_OFF) as *mut u8) |= 2;
+    }
+    Some(match slot.first {
+        1 => "another option had its button: from now on the row goes first",
+        2 => "still not drawn: the other control on the same key is tried",
+        _ => "GIVEN UP: its key cannot be won here, choose another one in VISF Settings",
+    })
+}
+
+/// The five rows inside a car: whether each is drawn, and its key down.
+pub const CAR_BUTTONS: [u32; 5] = [gamepad::BTN_X, gamepad::BTN_B, gamepad::BTN_X, gamepad::BTN_A, gamepad::BTN_B];
+
+/// Gives a prompt the game's own hold mode. False: it has the usual one, without a ring.
+unsafe fn give_ring(base: usize, prompt: usize, ms: u32) -> bool {
+    if !crate::rva::hold_mode_ok() {
+        return false;
+    }
+    let hold: unsafe extern "win64" fn(usize, u32) = unsafe { std::mem::transmute(base + crate::rva::RVA_PROMPT_HOLD_MODE) };
+    unsafe { hold(prompt, ms) };
+    let mode = unsafe { rd::<usize>(prompt + UIPROMPT_MODE_OFF) }.filter(|&m| is_valid_ptr(m));
+    let ok = mode.is_some_and(|m| unsafe {
+        rd::<usize>(m) == Some(base + VT_HOLD_MODE) && rd::<u32>(m + HOLD_MODE_MS_OFF) == Some(ms)
+    });
+    if !ok {
+        let std_mode: unsafe extern "win64" fn(usize) = unsafe { std::mem::transmute(base + RVA_UIPROMPT_SET_STD_MODE) };
+        unsafe { std_mode(prompt) };
+    }
+    ok
+}
+
+/// Fork: shows the rows inside a parked car. The first two are held for `hold_ms`. As `set_focus_prompts`.
+pub fn set_car_rows(want: [Option<&str>; 5], hold_ms: u32) -> Option<[Row; 5]> {
+    let base = BASE.load(Ordering::Acquire);
+    let mut mgr = PROMPTS.try_lock().ok()?;
+    if base != 0 && (want.iter().any(|w| w.is_some()) && ensure_initialized(&mut mgr, base) || mgr.car.iter().any(|s| s.visible)) {
+        for (i, want) in want.into_iter().enumerate() {
+            let slot = &mut mgr.car[i];
+            if slot.ptr == 0 {
+                let (Some(text), Some(sys)) = (want, get_prompt_system(base)) else { continue };
+                let button = CAR_BUTTONS[i];
+                let Some(control) = (unsafe { resolve_control_by_names(base, pad_btn_input_candidates(button)) }) else { continue };
+                slot.ptr = unsafe { register_slot(base, sys, PROMPT_ID_CAR_ROWS[i], control, text, Some(i as i32), &[], &[], false) };
+                slot.last_pad_bind = Some(PadBind::single(button));
+                if slot.ptr != 0 && i < 2 {
+                    slot.ring = unsafe { give_ring(base, slot.ptr, hold_ms) };
+                    if slot.ring {
+                        tracing::info!("intimacy/car: the ring round the key fills in {hold_ms} ms");
+                    } else {
+                        tracing::warn!("intimacy/car: no ring round the key: the game's hold mode is not the expected one");
+                    }
+                }
+            }
+            if want.is_some() && !slot.visible {
+                empty_ring(slot);
+            }
+            apply_slot(base, slot, want);
+        }
+    }
+    Some([0, 1, 2, 3, 4].map(|i| focus_row(&mgr.car[i])))
+}
+
+fn empty_ring(slot: &PromptSlot) {
+    let Some(mode) = slot.ring.then(|| unsafe { rd::<usize>(slot.ptr + UIPROMPT_MODE_OFF) }).flatten().filter(|&m| is_valid_ptr(m)) else {
+        return;
+    };
+    unsafe {
+        std::ptr::write_volatile((mode + HOLD_MODE_STATE_OFF) as *mut u32, 0);
+        std::ptr::write_volatile((mode + HOLD_MODE_SINCE_OFF) as *mut u64, 0);
+        std::ptr::write_volatile((mode + STD_MODE_PROGRESS_OFF) as *mut f32, 0.0);
+        *((slot.ptr + UIPROMPT_DIRTY_OFF) as *mut u8) |= 2;
+    }
+}
+
+/// Let go too soon: the ring is empty at once instead of running back.
+pub fn car_row_let_go(i: usize) {
+    if let Ok(m) = PROMPTS.try_lock() {
+        empty_ring(&m.car[i]);
+    }
+}
+
+/// `(drawn, its key down)` for each row inside the car. `None` when that cannot be told now.
+pub fn car_rows_now() -> Option<[(bool, bool); 5]> {
+    let m = PROMPTS.try_lock().ok()?;
+    Some([0, 1, 2, 3, 4].map(|i| {
+        let row = focus_row(&m.car[i]);
+        let mode = if row.on { unsafe { rd::<usize>(m.car[i].ptr + UIPROMPT_MODE_OFF) }.filter(|&p| is_valid_ptr(p)) } else { None };
+        // Only the key itself: a ring that fills or empties is no press.
+        let down = mode.and_then(|p| unsafe { rd::<u8>(p + STD_MODE_PRESSED_BITS_OFF) }).is_some_and(|b| b & 1 != 0);
+        (row.on && row.why == 0, down)
+    }))
+}
+
+/// As `help_focus_row`, for row `i` inside the car.
+pub fn help_car_row(i: usize, row: Row, looks: u8) -> Option<&'static str> {
+    let mut m = PROMPTS.try_lock().ok()?;
+    let slot = &mut m.car[i];
+    if slot.ptr == 0 || !slot.visible {
+        return None;
+    }
+    match row.why {
+        0 => note_won(slot),
+        3 | 36 => return win_button(slot, looks),
+        12 | 13 | 39 if row.types & 1 << TYPE_NO_CONTROL_CHECK == 0 => {
+            unsafe { set_type(slot.ptr, TYPE_NO_CONTROL_CHECK, true) };
+            return Some("its control's state is not looked at any more (type 17)");
+        }
+        _ => {}
+    }
+    None
+}
+
+/// Takes `TYPE_ALWAYS` off at once, from any thread: only memory of the prompt's own is written. The script
+/// thread, which may be standing still in a menu, takes the rows away when it runs again.
+pub fn focus_rows_yield() {
+    let Ok(m) = PROMPTS.try_lock() else { return };
+    for slot in m.focus.iter().filter(|s| s.ptr != 0 && s.always) {
+        unsafe { set_type(slot.ptr, TYPE_ALWAYS, false) };
+    }
+}
+
+/// The first row's button. The others are read from the keyboard or the controller alone.
+pub fn poll_focus_triggered() -> bool {
+    PROMPTS.try_lock().is_ok_and(|mut m| poll_slot_triggered(&mut m.focus[0], "Focus", false))
+}
+
+/// A press only counts after the button has been seen up.
+pub fn reset_focus_latch() {
+    if let Ok(mut m) = PROMPTS.try_lock() {
+        m.focus[0].prev_pressed = false;
+        m.focus[0].armed_release = false;
+    }
+}
+
+/// Fork, tests only: the prompt side of the simulated game.
+#[cfg(test)]
+pub mod sim_prompts {
+    use super::*;
+
+    extern "win64" fn alloc(n: usize) -> usize {
+        crate::sim::mem(n)
+    }
+    extern "win64" fn lookup(_map: usize, out: *mut [u8; 4], hash: u32) {
+        let id = (hash as u16) | 1;
+        unsafe { *out = [id as u8, (id >> 8) as u8, 1, 0] };
+    }
+
+    /// As the game keeps them.
+    extern "win64" fn set_flag(p: usize, bit: u32, on: u8) {
+        unsafe {
+            let f = (p + UIPROMPT_FLAGS_OFF) as *mut u64;
+            *f = if on != 0 { *f | 1 << bit } else { *f & !(1 << bit) };
+        }
+    }
+    extern "win64" fn add_control(p: usize, id: u16, flag: u8) -> u32 {
+        unsafe {
+            crate::sim::put(p + UIPROMPT_CONTROLS_OFF, [id, u16::from(flag)]);
+            crate::sim::put(p + UIPROMPT_CONTROL_COUNT_OFF, 1i32);
+        }
+        0
+    }
+    /// What each prompt was like when it was registered: `(address, flags, control)`.
+    pub static REGISTERED: Mutex<Vec<(usize, u64, u16)>> = Mutex::new(Vec::new());
+    extern "win64" fn register(_sys: usize, p: usize) {
+        let now = unsafe { ((p + UIPROMPT_FLAGS_OFF) as *const u64).read() };
+        let control = unsafe { ((p + UIPROMPT_CONTROLS_OFF) as *const u16).read() };
+        REGISTERED.lock().unwrap().push((p, now, control));
+        BORN_TYPES.lock().unwrap().push((p, unsafe { ((p + UIPROMPT_TYPES_OFF) as *const u32).read() }));
+    }
+
+    pub fn install() {
+        crate::sim::plant(RVA_UIPROMPT_SET_FLAG, set_flag as usize);
+        crate::sim::plant(RVA_UIPROMPT_ADD_CONTROL, add_control as usize);
+        crate::sim::plant(RVA_UIPROMPT_REGISTER, register as usize);
+        crate::sim::plant(RVA_RAGE_ALLOC, alloc as usize);
+        crate::sim::plant(RVA_CONTROL_HASH_TO_INPUT, lookup as usize);
+        let sys = crate::sim::mem(0x1000);
+        unsafe {
+            crate::sim::put(sys + 0xE8, 1u8);
+            crate::sim::put(BASE.load(Ordering::Relaxed) + RVA_PROMPT_SYSTEM_PTR, sys);
+        }
+    }
+
+    pub fn scene_texts() -> Vec<String> {
+        let m = PROMPTS.lock().unwrap();
+        m.scene.iter().filter(|s| s.visible).map(|s| s.last_text.clone()).collect()
+    }
+
+    /// Scene prompts that share a control in memory, or any of the other ten that are on screen.
+    pub fn clashes() -> usize {
+        let m = PROMPTS.lock().unwrap();
+        let ctl: Vec<u32> = m
+            .scene
+            .iter()
+            .filter(|s| s.visible)
+            .map(|s| unsafe { *((s.ptr + UIPROMPT_CONTROLS_OFF) as *const u32) })
+            .collect();
+        let same = (0..ctl.len()).filter(|&i| ctl[..i].contains(&ctl[i])).count();
+        same + m.slots.iter().filter(|s| s.visible).count()
+    }
+
+    /// The focus rows on screen: text and control.
+    pub fn focus() -> Vec<(String, u16)> {
+        let m = PROMPTS.lock().unwrap();
+        m.focus.iter().filter(|s| s.visible).map(|s| (s.last_text.clone(), focus_row(s).control)).collect()
+    }
+    /// The game does not draw row `i`, for reason `why`.
+    pub fn hide_focus(i: usize, why: u8) {
+        let m = PROMPTS.lock().unwrap();
+        unsafe { crate::sim::put(m.focus[i].ptr + UIPROMPT_HIDDEN_WHY_OFF, why) };
+    }
+    pub fn focus_at_birth(i: usize) -> (u64, u16) {
+        let p = PROMPTS.lock().unwrap().focus[i].ptr;
+        REGISTERED.lock().unwrap().iter().find(|r| r.0 == p).map(|r| (r.1, r.2)).unwrap()
+    }
+
+    pub fn focus_types(i: usize) -> u32 {
+        let m = PROMPTS.lock().unwrap();
+        unsafe { rd::<u32>(m.focus[i].ptr + UIPROMPT_TYPES_OFF) }.unwrap()
+    }
+    /// The type each prompt had when it was registered.
+    pub fn types_at_birth(i: usize) -> u32 {
+        let p = PROMPTS.lock().unwrap().focus[i].ptr;
+        BORN_TYPES.lock().unwrap().iter().find(|r| r.0 == p).map(|r| r.1).unwrap()
+    }
+    static BORN_TYPES: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
+
+    pub fn focus_created() -> bool {
+        PROMPTS.lock().unwrap().focus.iter().any(|s| s.ptr != 0)
+    }
+
+    /// Of the ten others, those on screen.
+    pub fn others() -> Vec<String> {
+        PROMPTS.lock().unwrap().slots.iter().filter(|s| s.visible).map(|s| s.last_text.clone()).collect()
+    }
+
+    /// The control `button` is drawn with.
+    pub fn control_of(button: u32) -> u16 {
+        (joaat(pad_btn_input_candidates(button)[0]) as u16) | 1
+    }
+
+    pub fn press_focus(down: bool) {
+        let m = PROMPTS.lock().unwrap();
+        unsafe {
+            if rd::<usize>(m.focus[0].ptr + UIPROMPT_MODE_OFF).unwrap_or(0) == 0 {
+                crate::sim::put(m.focus[0].ptr + UIPROMPT_MODE_OFF, crate::sim::mem(0x100));
+            }
+            let mode = rd::<usize>(m.focus[0].ptr + UIPROMPT_MODE_OFF).unwrap();
+            crate::sim::put(mode + STD_MODE_PRESSED_BITS_OFF, u8::from(down));
+        }
+    }
+
+    pub fn focus_score(i: usize) -> f32 {
+        let m = PROMPTS.lock().unwrap();
+        unsafe { rd::<f32>(m.focus[i].ptr + UIPROMPT_SCORE_OFF) }.unwrap()
+    }
+
+    pub fn car() -> Vec<String> {
+        PROMPTS.lock().unwrap().car.iter().filter(|s| s.visible).map(|s| s.last_text.clone()).collect()
+    }
+    pub fn car_controls() -> Vec<u16> {
+        PROMPTS.lock().unwrap().car.iter().filter(|s| s.visible).map(|s| focus_row(s).control).collect()
+    }
+    pub fn hide_car(i: usize, why: u8) {
+        let m = PROMPTS.lock().unwrap();
+        unsafe { crate::sim::put(m.car[i].ptr + UIPROMPT_HIDDEN_WHY_OFF, why) };
+    }
+    fn mode_of(p: usize) -> usize {
+        unsafe {
+            if rd::<usize>(p + UIPROMPT_MODE_OFF).unwrap_or(0) == 0 {
+                crate::sim::put(p + UIPROMPT_MODE_OFF, crate::sim::mem(0x100));
+            }
+            rd::<usize>(p + UIPROMPT_MODE_OFF).unwrap()
+        }
+    }
+    /// The buttons that are down now: every row on one of them sees it, on screen or not.
+    pub fn hold_buttons(buttons: &[u32]) {
+        let m = PROMPTS.lock().unwrap();
+        for (slot, button) in m.car.iter().zip(CAR_BUTTONS).filter(|(s, _)| s.ptr != 0) {
+            unsafe { crate::sim::put(mode_of(slot.ptr) + STD_MODE_PRESSED_BITS_OFF, u8::from(buttons.contains(&button))) };
+        }
+    }
+    /// The game's hold mode for row `i`: state and how full the ring is, put there or read.
+    pub fn ring(i: usize, set: Option<(u32, f32)>) -> Option<(u32, f32)> {
+        let m = PROMPTS.lock().unwrap();
+        let mode = m.car[i].ring.then(|| mode_of(m.car[i].ptr))?;
+        unsafe {
+            if let Some((state, full)) = set {
+                crate::sim::put(mode + HOLD_MODE_STATE_OFF, state);
+                crate::sim::put(mode + STD_MODE_PROGRESS_OFF, full);
+            }
+            Some((rd(mode + HOLD_MODE_STATE_OFF)?, rd(mode + STD_MODE_PROGRESS_OFF)?))
+        }
+    }
+    extern "win64" fn hold_mode(p: usize, ms: u32) {
+        let mode = crate::sim::mem(0x100);
+        unsafe {
+            crate::sim::put(mode, BASE.load(Ordering::Relaxed) + VT_HOLD_MODE);
+            crate::sim::put(mode + HOLD_MODE_MS_OFF, ms);
+            crate::sim::put(p + UIPROMPT_MODE_OFF, mode);
+        }
+    }
+    /// The next time they are made again.
+    pub fn forget_car() {
+        for s in &mut PROMPTS.lock().unwrap().car {
+            (s.ptr, s.visible, s.ring) = (0, false, false);
+        }
+    }
+    pub fn install_hold_mode() {
+        crate::sim::plant(crate::rva::RVA_PROMPT_HOLD_MODE, hold_mode as *const () as usize);
+    }
+
+    pub fn created() -> bool {
+        PROMPTS.lock().unwrap().scene_created
     }
 }
 

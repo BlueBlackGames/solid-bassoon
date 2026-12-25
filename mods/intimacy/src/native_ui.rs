@@ -67,6 +67,12 @@ pub const TXT_INCALL_STAND_DANCE: u32 = 0xBEBE_5042;
 pub const TXT_INCALL_STAND_VIP: u32 = 0xBEBE_5043;
 pub const TXT_INCALL_STAND_CANCEL: u32 = 0xBEBE_5044;
 
+// Fork: the box on whoever the player focuses, and the partner box without a name.
+pub const TXT_FOCUS_TITLE: u32 = 0xBEBE_5050;
+pub const TXT_FOCUS_BODY: u32 = 0xBEBE_5051;
+pub const TXT_FOCUS_SPEND: u32 = 0xBEBE_5052;
+pub const TXT_FOCUS_HOME: u32 = 0xBEBE_5053;
+
 // Verified `UI_EVENT_CHANNEL_FEED` (`channel == 0`) button event hashes (`0x1427E6650`, `0x1428B9857`).
 const UI_CHANNEL_FEED: u32 = 0;
 const HASH_FEED_ACCEPT: u32 = 0x9840_1679; // joaat("feedaccept") -> AcceptButton (A / Cross / Enter)
@@ -102,12 +108,100 @@ const MODAL_KIND_CLUB_UPSELL: u8 = 6;
 const MODAL_KIND_LUCIA_LISTING: u8 = 7;
 const MODAL_KIND_INCALL_COUCH: u8 = 8;
 const MODAL_KIND_INCALL_STANDING: u8 = 9;
+const MODAL_KIND_FOCUS: u8 = 10;
 
 static MODAL_HANDLE: AtomicU32 = AtomicU32::new(0);
 static MODAL_PENDING_OPEN: AtomicBool = AtomicBool::new(false);
 static MODAL_FROM_MISSION: AtomicBool = AtomicBool::new(false);
 static MODAL_KIND: AtomicU8 = AtomicU8::new(MODAL_KIND_CRIB);
 static PENDING_CHOICE: AtomicU8 = AtomicU8::new(CHOICE_NONE);
+/// Fork: who the open Crib or Mission dialog is about. Chosen when it opens and never looked for again.
+static PARTNER: std::sync::Mutex<Option<crate::adult::Person>> = std::sync::Mutex::new(None);
+
+fn set_partner(p: Option<crate::adult::Person>) {
+    *PARTNER.lock().unwrap_or_else(|e| e.into_inner()) = p;
+}
+
+/// The person the dialog was opened for, if she is still the same one and still allowed.
+pub fn take_partner() -> Option<usize> {
+    let p = PARTNER.lock().unwrap_or_else(|e| e.into_inner()).take();
+    p.and_then(|p| p.still("dialog choice"))
+}
+
+static MODAL_NAMES: AtomicBool = AtomicBool::new(false);
+
+/// Fork: the partner box says who it is about, and only calls Mandy Mandy.
+pub fn modal_names() -> bool {
+    MODAL_NAMES.load(Ordering::Relaxed)
+}
+
+pub fn set_modal_names(on: bool) {
+    MODAL_NAMES.store(on, Ordering::Relaxed);
+}
+
+fn set_text(id: u32, text: &str) {
+    #[cfg(test)]
+    sim_modal::TEXTS.lock().unwrap().push((id, text.to_owned()));
+    if let Ok(t) = std::ffi::CString::new(text) {
+        bbc_mods::pause_entries::set_label(id, Some(Box::leak(t.into_boxed_c_str())));
+    }
+}
+
+/// Fork: opens the partner box with `name`, or without any when it is not known.
+pub fn open_partner_modal(partner: crate::adult::Person, name: Option<&str>, is_male: bool, from_mission: bool) {
+    if is_modal_open() {
+        return;
+    }
+    set_partner(Some(partner));
+    set_text(TXT_ESCORT_TITLE, &name.unwrap_or("Intimacy").to_uppercase());
+    set_text(TXT_ESCORT_BODY, "How do you want to spend time together?");
+    PENDING_CHOICE.store(CHOICE_NONE, Ordering::Release);
+    MODAL_FROM_MISSION.store(from_mission, Ordering::Release);
+    MODAL_KIND.store(if from_mission { MODAL_KIND_MISSION } else { MODAL_KIND_CRIB }, Ordering::Release);
+    MODAL_PENDING_OPEN.store(true, Ordering::Release);
+    crate::undress::request_open_modal(
+        TXT_ESCORT_TITLE,
+        TXT_ESCORT_BODY,
+        if is_male { TXT_CHOICE_KEEP_OUTFITS_MALE } else { TXT_CHOICE_KEEP_OUTFIT },
+        TXT_CHOICE_NUDE,
+        TXT_CHOICE_DECLINE,
+    );
+    tracing::info!("intimacy: partner box queued (name={name:?}, from_mission={from_mission})");
+}
+
+/// Fork: leaves the partner box's answer for `take_choice` and `take_partner`, with no box.
+pub fn answer_partner(partner: crate::adult::Person, nude: bool) {
+    if is_modal_open() {
+        return;
+    }
+    set_partner(Some(partner));
+    MODAL_FROM_MISSION.store(false, Ordering::Release);
+    MODAL_KIND.store(MODAL_KIND_CRIB, Ordering::Release);
+    PENDING_CHOICE.store(if nude { CHOICE_NUDE } else { CHOICE_BIKINI }, Ordering::Release);
+}
+
+/// Fork: opens the options on the companion the player focuses.
+pub fn open_focus_modal(partner: crate::adult::Person, name: &str) {
+    if is_modal_open() {
+        return;
+    }
+    set_partner(Some(partner));
+    set_text(TXT_FOCUS_TITLE, &name.to_uppercase());
+    set_text(TXT_FOCUS_BODY, &format!("What do you want to do with {name}?"));
+    set_text(TXT_FOCUS_SPEND, "Spend Time");
+    set_text(TXT_FOCUS_HOME, "Send Home");
+    PENDING_CHOICE.store(CHOICE_NONE, Ordering::Release);
+    MODAL_FROM_MISSION.store(false, Ordering::Release);
+    MODAL_KIND.store(MODAL_KIND_FOCUS, Ordering::Release);
+    MODAL_PENDING_OPEN.store(true, Ordering::Release);
+    crate::undress::request_open_modal(TXT_FOCUS_TITLE, TXT_FOCUS_BODY, TXT_FOCUS_SPEND, TXT_FOCUS_HOME, TXT_CHOICE_DECLINE);
+    tracing::info!("intimacy: options box queued ({name})");
+}
+
+/// Bikini is "Spend Time", Nude is "Send Home".
+pub fn take_focus_choice() -> Option<KitchenChoice> {
+    take_choice_for_kind(MODAL_KIND_FOCUS)
+}
 
 /// Registers all native text labels for the Mandy kitchen choice modal via `bbc-mods`'s text lookup hook.
 pub fn register_labels() {
@@ -198,10 +292,11 @@ pub fn is_modal_open() -> bool {
 }
 
 /// Queues opening the game's native Modal Choice Dialog on the next script-thread pump.
-pub fn open_kitchen_choice_modal(from_mission: bool) {
+pub fn open_kitchen_choice_modal(partner: crate::adult::Person, from_mission: bool) {
     if is_modal_open() {
         return;
     }
+    set_partner(Some(partner));
     PENDING_CHOICE.store(CHOICE_NONE, Ordering::Release);
     MODAL_FROM_MISSION.store(from_mission, Ordering::Release);
     MODAL_KIND.store(if from_mission { MODAL_KIND_MISSION } else { MODAL_KIND_CRIB }, Ordering::Release);
@@ -217,14 +312,20 @@ pub fn open_kitchen_choice_modal(from_mission: bool) {
 }
 
 /// Queues opening the game's native Modal Choice Dialog for any companion safehouse hangout (`from_mission = false`).
-pub fn open_companion_crib_choice_modal(display_name: &str, is_mandy: bool, is_male_partner: bool) {
+pub fn open_companion_crib_choice_modal(
+    partner: crate::adult::Person,
+    display_name: &str,
+    is_mandy: bool,
+    is_male_partner: bool,
+) {
     if is_mandy {
-        open_crib_choice_modal();
+        open_crib_choice_modal(partner);
         return;
     }
     if is_modal_open() {
         return;
     }
+    set_partner(Some(partner));
     if let Ok(title) = std::ffi::CString::new(display_name.to_uppercase()) {
         bbc_mods::pause_entries::set_label(TXT_ESCORT_TITLE, Some(Box::leak(title.into_boxed_c_str())));
     }
@@ -548,10 +649,11 @@ pub fn open_incall_standing_modal(client_name: &str, rate_usd: u32, already_paid
 }
 
 /// Queues opening the game's native Modal Choice Dialog for Mandy's safehouse hangout (`from_mission = false`).
-pub fn open_crib_choice_modal() {
+fn open_crib_choice_modal(partner: crate::adult::Person) {
     if is_modal_open() {
         return;
     }
+    set_partner(Some(partner));
     PENDING_CHOICE.store(CHOICE_NONE, Ordering::Release);
     MODAL_FROM_MISSION.store(false, Ordering::Release);
     MODAL_KIND.store(MODAL_KIND_CRIB, Ordering::Release);
@@ -700,6 +802,41 @@ pub extern "system" fn hook_ui_event_dispatch(bus: usize, event: usize) {
     if orig_addr != 0 {
         let orig: extern "system" fn(usize, usize) = unsafe { std::mem::transmute(orig_addr) };
         orig(bus, event);
+    }
+}
+
+/// Fork, tests only: what the open box says, and an answer to it.
+#[cfg(test)]
+pub(crate) mod sim_modal {
+    use super::*;
+
+    pub static TEXTS: std::sync::Mutex<Vec<(u32, String)>> = std::sync::Mutex::new(Vec::new());
+
+    /// Title and body last given to the partner box.
+    pub fn texts() -> [String; 2] {
+        let t = TEXTS.lock().unwrap();
+        [TXT_ESCORT_TITLE, TXT_ESCORT_BODY].map(|id| t.iter().rev().find(|x| x.0 == id).unwrap().1.clone())
+    }
+
+    pub fn kind_is_focus() -> bool {
+        is_modal_open() && MODAL_KIND.load(Ordering::Relaxed) == MODAL_KIND_FOCUS
+    }
+    pub fn kind_is_flirt() -> bool {
+        is_modal_open() && MODAL_KIND.load(Ordering::Relaxed) == MODAL_KIND_FLIRT
+    }
+    pub fn kind_is_partner() -> bool {
+        is_modal_open() && matches!(MODAL_KIND.load(Ordering::Relaxed), MODAL_KIND_CRIB | MODAL_KIND_MISSION)
+    }
+    pub fn answer(c: KitchenChoice) {
+        PENDING_CHOICE.store(
+            match c {
+                KitchenChoice::Bikini => CHOICE_BIKINI,
+                KitchenChoice::Nude => CHOICE_NUDE,
+                KitchenChoice::Decline => CHOICE_DECLINE,
+            },
+            Ordering::Release,
+        );
+        dismiss_kitchen_choice_modal();
     }
 }
 

@@ -31,12 +31,12 @@ use crate::audio::{CTX_GENERIC_CURSE_HIGH, CTX_GENERIC_SHOCKED, CTX_GET_LOST, CT
 use crate::math::{Vec3, joaat32};
 use crate::native_ui::FlirtApproach;
 use crate::rva::{
-    DEFAULT_NAVMESH_FINAL_HEADING, clear_ped_tasks_real_locked, does_anim_dict_exist_locked, entity_handle,
+    DEFAULT_NAVMESH_FINAL_HEADING, clear_ped_tasks_primary_locked, clear_ped_tasks_real_locked, does_anim_dict_exist_locked, entity_handle,
     entity_world_pos, entity_yaw, for_each_live_ped, get_anim_clip_locked, get_interior_at_coords,
     has_anim_dict_loaded_locked, interior_proxy_info, is_cellphone_active, is_jason_ped, is_lucia_ped, is_mandy_ped,
     is_on_mission, is_ped_dead_or_dying, is_ped_female_human, is_ped_live, local_player_ped, ped_current_vehicle,
-    request_anim_dict_locked, task_scripted_anim_locked, task_turn_ped_to_face_entity_locked,
-    task_wander_standard_locked,
+    request_anim_dict_locked, is_script_task_active_locked, set_ped_blocking_non_temp_events_locked,
+    task_scripted_anim_locked, task_turn_ped_to_face_entity_locked, task_wander_standard_locked,
 };
 
 // ============================================================================
@@ -261,6 +261,116 @@ static FLIRT_DIFFICULTY: AtomicU8 = AtomicU8::new(FlirtDifficulty::Normal as u8)
 static HAS_SCRIPT_WORK: AtomicBool = AtomicBool::new(false);
 static LAST_PUMP_MS: AtomicU64 = AtomicU64::new(0);
 
+// ============================================================================
+// Fork: she stands still for the talk (`intimacy.flirt_hold`, off by default)
+// ============================================================================
+
+const OPENER_MS: u64 = 900;
+const TASK_ID_GESTURE: u32 = crate::rva::TASK_ID_SCRIPTED_ANIM;
+/// After a yes she is kept for the companion code; if it does not take her by then she is let go.
+const HANDOFF_MAX_MS: u64 = 2_000;
+/// After a yes she comes to him, so being farther than usual does not take it back.
+const YES_MAX_DIST_M: f32 = 25.0;
+
+static HOLD_ON: AtomicBool = AtomicBool::new(false);
+/// True while some woman is held, so the script thread keeps being pumped until she is let go.
+static HOLDING: AtomicBool = AtomicBool::new(false);
+
+pub fn hold_enabled() -> bool {
+    HOLD_ON.load(Ordering::Relaxed)
+}
+
+pub fn set_hold_enabled(on: bool) {
+    HOLD_ON.store(on, Ordering::Relaxed);
+}
+
+/// A woman kept standing: her random reactions are blocked and she faces Jason.
+#[derive(Clone, Copy, Debug)]
+struct Hold {
+    ped: usize,
+    handle: u32,
+    /// How she stands: the same as beside him in the street.
+    stand: crate::street_follow::Follow,
+    /// The gesture under way is one of the talk's.
+    clip: bool,
+    /// When she was offered to the companion code after a yes.
+    handed_ms: Option<u64>,
+}
+
+unsafe fn hold_start_locked(st: &mut FlirtState, ped: usize, handle: u32, now_ms: u64) {
+    if !hold_enabled() {
+        return;
+    }
+    unsafe { hold_release_locked(st, "new talk") };
+    let blocked = unsafe { set_ped_blocking_non_temp_events_locked(ped, true) };
+    let stand = crate::street_follow::Follow::standing(now_ms, entity_world_pos(ped).unwrap_or(Vec3::ZERO));
+    st.hold = Some(Hold { ped, handle, stand, clip: false, handed_ms: None });
+    HOLDING.store(true, Ordering::Release);
+    tracing::info!("intimacy/flirt: holding ped={ped:#x} (handle={handle:#x}, block_ev={blocked})");
+}
+
+/// Keeps her in place between rounds and gestures.
+unsafe fn hold_renew_locked(st: &mut FlirtState, player: usize, now_ms: u64) {
+    let played = matches!(st.phase, FlirtPhase::Reacting { .. }) && st.target_anim.as_ref().is_some_and(|a| a.dispatched);
+    let Some(h) = st.hold.as_mut() else { return };
+    if crate::is_scene_active() || !is_ped_live(h.ped) || entity_handle(h.ped) != Some(h.handle) {
+        return;
+    }
+    if played && !h.clip {
+        h.stand.other_clip();
+    }
+    let just_begun = played && !std::mem::replace(&mut h.clip, played);
+    if just_begun || (played && unsafe { is_script_task_active_locked(h.ped, TASK_ID_GESTURE) }) {
+        return;
+    }
+    unsafe { crate::street_follow::stand_locked(&mut h.stand, now_ms, player, h.ped) };
+}
+
+/// Lets her go. Every way out of the talk except a yes that was taken over ends here.
+unsafe fn hold_release_locked(st: &mut FlirtState, why: &str) {
+    let Some(h) = st.hold.take() else { return };
+    HOLDING.store(false, Ordering::Release);
+    let same = is_ped_live(h.ped) && entity_handle(h.ped) == Some(h.handle);
+    if same {
+        unsafe {
+            let _ = set_ped_blocking_non_temp_events_locked(h.ped, false);
+            if !is_ped_dead_or_dying(h.ped) && ped_current_vehicle(h.ped).is_none() && !crate::is_scene_active() {
+                clear_ped_tasks_primary_locked(h.ped, true, true, true, true);
+                let _ = task_wander_standard_locked(h.ped, DEFAULT_NAVMESH_FINAL_HEADING, 0);
+            }
+        }
+    }
+    tracing::info!("intimacy/flirt: released ped={:#x} ({why}, still_there={same})", h.ped);
+}
+
+/// After a yes: done when the companion code has her, let go when it did not take her.
+unsafe fn hold_handoff_locked(st: &mut FlirtState, now_ms: u64) {
+    let Some(Hold { ped, handed_ms: Some(since), .. }) = st.hold else { return };
+    if crate::bootycall::active_companion_ped() == Some(ped) {
+        st.hold = None;
+        HOLDING.store(false, Ordering::Release);
+        if !crate::street_follow::enabled() {
+            // The player's group moves her only when no other task is on.
+            unsafe { clear_ped_tasks_primary_locked(ped, true, true, true, true) };
+        }
+        tracing::info!("intimacy/flirt: ped={ped:#x} now follows Jason; hold handed over");
+    } else if now_ms.saturating_sub(since) >= HANDOFF_MAX_MS {
+        unsafe { hold_release_locked(st, "companion code did not take her") };
+        announce_yes(false);
+    }
+}
+
+/// Fork: what to say about her yes, kept until it is known whether she comes along.
+static YES: Mutex<Option<(String, &'static str)>> = Mutex::new(None);
+
+/// She follows him now, or it came to nothing. Says so once.
+pub fn announce_yes(follows: bool) {
+    let Some((title, msg)) = YES.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    let msg = if follows { msg } else { "She said yes, but you lost her. She isn't following you." };
+    tracing::info!("intimacy/flirt: her yes: follows={follows}");
+    crate::undress::request_toast(&title, msg, 5.5);
+}
+
 pub fn is_enabled() -> bool {
     FLIRT_ENABLED.load(Ordering::Relaxed)
 }
@@ -282,7 +392,7 @@ pub fn set_difficulty_idx(idx: usize) {
 
 #[inline]
 pub fn has_script_work() -> bool {
-    HAS_SCRIPT_WORK.load(Ordering::Acquire)
+    HAS_SCRIPT_WORK.load(Ordering::Acquire) || HOLDING.load(Ordering::Acquire)
 }
 
 /// Pure helper returning the club/bar venue name if `arch_key` is a verified club/bar MLO.
@@ -517,13 +627,19 @@ struct FlirtState {
     prompt_visible: bool,
     pending_start_flirt: bool,
     pending_approach: Option<FlirtApproach>,
+    /// Fork: his opener, chosen on focus.
+    opener: Option<FlirtApproach>,
     pending_abort: bool,
+    /// Why the talk is being cut, for the log.
+    abort_why: String,
+    started_ms: u64,
     last_scan_ms: u64,
     roll_counter: u64,
     jason_anim: Option<PendingAnim>,
     target_anim: Option<PendingAnim>,
     chat: Option<Chat>,
     cooldowns: CooldownList,
+    hold: Option<Hold>,
 }
 
 impl FlirtState {
@@ -539,27 +655,41 @@ impl FlirtState {
             prompt_visible: false,
             pending_start_flirt: false,
             pending_approach: None,
+            opener: None,
             pending_abort: false,
+            abort_why: String::new(),
+            started_ms: 0,
             last_scan_ms: 0,
             roll_counter: 0,
             jason_anim: None,
             target_anim: None,
             chat: None,
             cooldowns: CooldownList::new(),
+            hold: None,
         }
     }
 }
 
 static STATE: Mutex<FlirtState> = Mutex::new(FlirtState::new());
 
+impl FlirtState {
+    fn abort(&mut self, why: &str) {
+        if !self.pending_abort {
+            self.pending_abort = true;
+            self.abort_why = why.to_owned();
+        }
+        HAS_SCRIPT_WORK.store(true, Ordering::Release);
+    }
+}
+
 pub fn request_abort(reason: &str) {
     if let Ok(mut st) = STATE.lock() {
         let busy = st.phase != FlirtPhase::Idle || st.prompt_visible || st.pending_start_flirt;
         if busy {
-            st.pending_abort = true;
+            st.abort(reason);
             st.pending_start_flirt = false;
             st.pending_approach = None;
-            HAS_SCRIPT_WORK.store(true, Ordering::Release);
+            st.opener = None;
             tracing::info!("intimacy/flirt: abort requested ({reason})");
         }
     }
@@ -571,7 +701,7 @@ pub fn request_abort(reason: &str) {
 pub fn tick_frame(foreground: bool, game_paused: bool, scene_active: bool) {
     let now = crate::now_ms();
     if !crate::is_enabled() || !is_enabled() {
-        if HAS_SCRIPT_WORK.load(Ordering::Acquire) {
+        if has_script_work() {
             request_abort("mod or flirt disabled");
         }
         return;
@@ -600,8 +730,7 @@ pub fn tick_frame(foreground: bool, game_paused: bool, scene_active: bool) {
 
     let Some(player) = local_player_ped().filter(|&p| is_ped_live(p)) else {
         if st.phase != FlirtPhase::Idle || st.prompt_visible {
-            st.pending_abort = true;
-            HAS_SCRIPT_WORK.store(true, Ordering::Release);
+            st.abort("no player");
         }
         return;
     };
@@ -617,8 +746,19 @@ pub fn tick_frame(foreground: bool, game_paused: bool, scene_active: bool) {
 
     if !eligible_now {
         if st.phase != FlirtPhase::Idle || st.prompt_visible {
-            st.pending_abort = true;
-            HAS_SCRIPT_WORK.store(true, Ordering::Release);
+            st.abort(if is_ped_dead_or_dying(player) {
+                "Jason is dead"
+            } else if is_on_mission() {
+                "on a mission"
+            } else if ped_current_vehicle(player).is_some() {
+                "Jason is in a vehicle"
+            } else if is_cellphone_active() {
+                "the phone is open"
+            } else if companion_busy {
+                "he has a companion"
+            } else {
+                "not Jason"
+            });
         }
         crate::prompt::reset_flirt_latch();
         return;
@@ -627,12 +767,24 @@ pub fn tick_frame(foreground: bool, game_paused: bool, scene_active: bool) {
     if st.phase != FlirtPhase::Idle {
         // Active Choosing / Reacting phases run on script thread; abort if player walks far away.
         if let (Some(ppos), Some(tpos)) = (entity_world_pos(player), entity_world_pos(st.target_ped)) {
-            if ppos.dist(tpos) > FLIRT_ABORT_DIST_M || !is_ped_live(st.target_ped) || is_ped_dead_or_dying(st.target_ped) {
-                st.pending_abort = true;
-                HAS_SCRIPT_WORK.store(true, Ordering::Release);
+            let said_yes = matches!(st.phase, FlirtPhase::Reacting { accepted: true, .. });
+            let max = if said_yes && hold_enabled() { YES_MAX_DIST_M } else { FLIRT_ABORT_DIST_M };
+            if !is_ped_live(st.target_ped) || is_ped_dead_or_dying(st.target_ped) {
+                st.abort("she is dead or gone");
+            } else if ppos.dist(tpos) > max {
+                st.abort(&format!("too far, limit {max} m"));
             }
         } else {
-            st.pending_abort = true;
+            st.abort("she is gone");
+        }
+        return;
+    }
+
+    // Fork: offered on whoever the player focuses, and so not on whoever is near.
+    if crate::focus::active() {
+        if st.candidate_ped != 0 || st.prompt_visible {
+            st.candidate_ped = 0;
+            st.candidate_handle = 0;
             HAS_SCRIPT_WORK.store(true, Ordering::Release);
         }
         return;
@@ -682,7 +834,7 @@ pub fn tick_frame(foreground: bool, game_paused: bool, scene_active: bool) {
             return;
         }
         let Some(score) = score_flirt_candidate(ppos, pyaw, tpos) else { return };
-        if best.map_or(true, |(bs, _, _)| score < bs) {
+        if best.map_or(true, |(bs, _, _)| score < bs) && crate::adult::ok(ped, "Flirt prompt") {
             best = Some((score, ped, handle));
         }
     });
@@ -694,6 +846,40 @@ pub fn tick_frame(foreground: bool, game_paused: bool, scene_active: bool) {
         st.candidate_club = club;
         HAS_SCRIPT_WORK.store(true, Ordering::Release);
     }
+}
+
+/// Fork: whether the Flirt prompt could be offered on `ped`. The same rules as the scan, without its cone:
+/// the player already chose her. `None` when the state is in use.
+pub fn can_flirt_with(player: usize, ped: usize) -> Option<bool> {
+    if !crate::is_enabled() || !is_enabled() || !is_jason_ped(player) || crate::bootycall::active_companion_ped().is_some() {
+        return Some(false);
+    }
+    if !is_ped_female_human(ped) || is_lucia_ped(ped) || is_mandy_ped(ped) {
+        return Some(false);
+    }
+    let Some(handle) = entity_handle(ped) else { return Some(false) };
+    let mut st = STATE.try_lock().ok()?;
+    Some(
+        st.phase == FlirtPhase::Idle
+            && !st.pending_start_flirt
+            && !st.cooldowns.is_cooled_down(handle, crate::now_ms())
+            && !crate::bootycall::is_dismissing_ped(ped, handle),
+    )
+}
+
+/// Fork: starts the usual Flirt with the person the player focused. `bold`: his opener, already chosen without
+/// the dialog. All that follows is the same.
+pub fn start_with(person: crate::adult::Person, bold: Option<bool>) {
+    let Ok(mut st) = STATE.lock() else { return };
+    if st.phase != FlirtPhase::Idle {
+        return;
+    }
+    st.target_ped = person.ped;
+    st.target_handle = person.handle;
+    st.target_club = local_player_ped().and_then(entity_world_pos).and_then(detect_club_context);
+    st.pending_start_flirt = true;
+    st.opener = bold.map(|b| if b { FlirtApproach::Bold } else { FlirtApproach::Smooth });
+    HAS_SCRIPT_WORK.store(true, Ordering::Release);
 }
 
 unsafe fn pump_anim_req_locked(req_opt: &mut Option<PendingAnim>) {
@@ -743,7 +929,23 @@ unsafe fn pump_anim_req_locked(req_opt: &mut Option<PendingAnim>) {
     }
 }
 
-fn finish_cleanup_locked(st: &mut FlirtState, clear_protection: bool) {
+const HANDED: &str = "she said yes";
+
+fn finish_cleanup_locked(st: &mut FlirtState, clear_protection: bool, why: &str) {
+    if st.phase != FlirtPhase::Idle {
+        let dist = local_player_ped().and_then(entity_world_pos).zip(entity_world_pos(st.target_ped)).map(|(a, b)| a.dist(b));
+        tracing::info!(
+            "intimacy/flirt: talk ended: {why} (ped={:#x}, dist={:.1}m, after {:.1}s, {:?})",
+            st.target_ped,
+            dist.unwrap_or(-1.0),
+            LAST_PUMP_MS.load(Ordering::Relaxed).saturating_sub(st.started_ms) as f32 / 1_000.0,
+            st.phase
+        );
+        // Handed over: the companion code says whether she comes along.
+        if st.hold.is_none_or(|h| h.handed_ms.is_none()) && why != HANDED {
+            announce_yes(false);
+        }
+    }
     crate::prompt::set_flirt_prompt(None);
     st.prompt_visible = false;
     if clear_protection {
@@ -757,7 +959,12 @@ fn finish_cleanup_locked(st: &mut FlirtState, clear_protection: bool) {
         let handle = st.target_handle;
         st.cooldowns.record(handle, crate::now_ms());
     }
+    // A woman already offered to the companion code is settled by `hold_handoff_locked`.
+    if st.hold.is_some_and(|h| h.handed_ms.is_none()) {
+        unsafe { hold_release_locked(st, "talk over") };
+    }
     st.phase = FlirtPhase::Idle;
+    st.opener = None;
     st.target_ped = 0;
     st.target_handle = 0;
     st.target_club = None;
@@ -771,6 +978,7 @@ fn finish_cleanup_locked(st: &mut FlirtState, clear_protection: bool) {
 /// Script-thread pump called from `undress::hook_unlock` under `RVA_NATIVES_LOCK`.
 pub unsafe fn pump_script_thread_locked(now_ms: u64) {
     let Ok(mut st) = STATE.try_lock() else { return };
+    unsafe { hold_handoff_locked(&mut st, now_ms) };
 
     // Atomically pull any native modal choice directly on the script thread too so a choice
     // dispatched between `tick_frame` calls can never be lost as an "external modal dismiss".
@@ -790,7 +998,8 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
     // 0. Abort / disable cleanup
     if st.pending_abort || !crate::is_enabled() || !is_enabled() {
         let should_clear_prot = crate::bootycall::active_companion_ped().is_none();
-        finish_cleanup_locked(&mut st, should_clear_prot);
+        let why = std::mem::take(&mut st.abort_why);
+        finish_cleanup_locked(&mut st, should_clear_prot, if why.is_empty() { "switched off" } else { &why });
         st.candidate_ped = 0;
         st.candidate_handle = 0;
         HAS_SCRIPT_WORK.store(false, Ordering::Release);
@@ -802,7 +1011,7 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
         || entity_handle(st.target_ped) != Some(st.target_handle)
         || is_ped_dead_or_dying(st.target_ped) || ped_current_vehicle(st.target_ped).is_some())
     {
-        finish_cleanup_locked(&mut st, true);
+        finish_cleanup_locked(&mut st, true, "she is dead, gone or in a vehicle");
         HAS_SCRIPT_WORK.store(false, Ordering::Release);
         return;
     }
@@ -813,14 +1022,16 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
         let player = match local_player_ped().filter(|&p| is_ped_live(p)) {
             Some(p) => p,
             None => {
-                finish_cleanup_locked(&mut st, true);
+                finish_cleanup_locked(&mut st, true, "no player");
                 HAS_SCRIPT_WORK.store(false, Ordering::Release);
                 return;
             }
         };
         let target = st.target_ped;
-        if !is_ped_live(target) || is_ped_dead_or_dying(target) || entity_handle(target) != Some(st.target_handle) {
-            finish_cleanup_locked(&mut st, true);
+        if !is_ped_live(target) || is_ped_dead_or_dying(target) || entity_handle(target) != Some(st.target_handle)
+            || !crate::adult::ok(target, "Flirt start")
+        {
+            finish_cleanup_locked(&mut st, true, "she may not be talked to");
             HAS_SCRIPT_WORK.store(false, Ordering::Release);
             return;
         }
@@ -828,13 +1039,26 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
         st.prompt_visible = false;
         crate::undress::set_protected_companion_ped(target);
         unsafe {
-            clear_ped_tasks_real_locked(target);
+            if hold_enabled() {
+                // The other one leaves her walk on, and she walks away with the dialog open.
+                clear_ped_tasks_primary_locked(target, true, true, true, true);
+                request_anim_dict_locked(joaat32(DICT_FEMALE_FLIRT_IDLE));
+            } else {
+                clear_ped_tasks_real_locked(target);
+            }
             let _ = task_turn_ped_to_face_entity_locked(player, target, 2500);
-            let _ = task_turn_ped_to_face_entity_locked(target, player, 4000);
+            let ms = if hold_enabled() { crate::street_follow::STAND_TASK_MS } else { 4000 };
+            let _ = task_turn_ped_to_face_entity_locked(target, player, ms);
+            let handle = st.target_handle;
+            hold_start_locked(&mut st, target, handle, now_ms);
         }
         let is_club = st.target_club.is_some();
-        crate::native_ui::open_flirt_choice_modal(is_club, st.target_club);
+        if st.opener.is_none() {
+            crate::native_ui::open_flirt_choice_modal(is_club, st.target_club);
+        }
         st.phase = FlirtPhase::Choosing { started_ms: now_ms };
+        st.started_ms = now_ms;
+        *YES.lock().unwrap_or_else(|e| e.into_inner()) = None;
         tracing::info!(
             "intimacy/flirt: started interaction with ped={target:#x} (handle={:#x}, club={:?})",
             st.target_handle,
@@ -844,11 +1068,18 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
     }
 
     // 2. Process chosen approach from native `ModalDialogFeed`
+    // Fork: chosen beforehand. Both get the time to turn that the dialog gave them.
+    if matches!(st.phase, FlirtPhase::Choosing { started_ms } if now_ms.saturating_sub(started_ms) >= OPENER_MS)
+        && let Some(approach) = st.opener.take()
+    {
+        tracing::info!("intimacy/flirt: player chose approach {approach:?} on focus");
+        st.pending_approach = Some(approach);
+    }
     if let Some(approach) = st.pending_approach.take() {
         let player = match local_player_ped().filter(|&p| is_ped_live(p)) {
             Some(p) => p,
             None => {
-                finish_cleanup_locked(&mut st, true);
+                finish_cleanup_locked(&mut st, true, "no player");
                 HAS_SCRIPT_WORK.store(false, Ordering::Release);
                 return;
             }
@@ -864,7 +1095,7 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
                     let _ = task_wander_standard_locked(target, DEFAULT_NAVMESH_FINAL_HEADING, 0);
                 }
             }
-            finish_cleanup_locked(&mut st, true);
+            finish_cleanup_locked(&mut st, true, if approach == FlirtApproach::WalkAway { "he walked away" } else { "she is gone" });
             HAS_SCRIPT_WORK.store(false, Ordering::Release);
             return;
         }
@@ -904,7 +1135,8 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
             let pool = if is_club { CLUB_ACCEPT_TOASTS } else { STREET_ACCEPT_TOASTS };
             let msg = pool[(roll as usize) % pool.len()];
             let title = st.target_club.unwrap_or("VICE CITY FLIRT");
-            crate::undress::request_toast(&title.to_uppercase(), msg, 5.5);
+            // Said once she does follow him.
+            *YES.lock().unwrap_or_else(|e| e.into_inner()) = Some((title.to_uppercase(), msg));
             crate::haptics::trigger_accent_pulse(0.70);
             crate::trigger_pad_rumble_fallback(110, 120.0);
         } else if !final_no {
@@ -960,6 +1192,11 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
     }
 
     // 3. Advance active phase
+    if st.phase != FlirtPhase::Idle
+        && let Some(player) = local_player_ped().filter(|&p| is_ped_live(p))
+    {
+        unsafe { hold_renew_locked(&mut st, player, now_ms) };
+    }
     match st.phase {
         FlirtPhase::Idle => {
             if st.candidate_ped != 0 && is_ped_live(st.candidate_ped) {
@@ -982,8 +1219,9 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
             if now_ms.saturating_sub(started_ms) >= 600
                 && !crate::native_ui::is_modal_open()
                 && st.pending_approach.is_none()
+                && st.opener.is_none()
             {
-                finish_cleanup_locked(&mut st, true);
+                finish_cleanup_locked(&mut st, true, "the dialog was closed");
                 HAS_SCRIPT_WORK.store(false, Ordering::Release);
             }
         }
@@ -1011,10 +1249,11 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
                 if !accepted && alive && !crate::native_ui::is_modal_open() {
                     st.roll_counter = st.roll_counter.wrapping_add(1);
                     let roll = roll_0_99(now_ms, handle, st.roll_counter);
+                    let held = st.hold.is_some();
                     if let Some(chat) = st.chat.as_mut().filter(|c| c.interest > 0) {
                         if chat.next_round(roll) {
                             // One facing task per round. Normal world events can interrupt it.
-                            if let Some(player) = local_player_ped().filter(|&p| is_ped_live(p)) {
+                            if let Some(player) = local_player_ped().filter(|&p| is_ped_live(p) && !held) {
                                 unsafe { let _ = task_turn_ped_to_face_entity_locked(target, player, 4000); }
                             }
                             chat.open();
@@ -1025,13 +1264,16 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
                         }
                     }
                 }
-                if accepted && alive {
+                if accepted && alive && crate::adult::ok(target, "Flirt yes") {
                     let display_name = match club {
                         Some(_) => "Club Date",
                         None => "Vice City Date",
                     };
+                    if let Some(h) = st.hold.as_mut() {
+                        h.handed_ms = Some(now_ms);
+                    }
                     // Keep protection active across handoff to `bootycall::request_adopt_live_companion`!
-                    finish_cleanup_locked(&mut st, false);
+                    finish_cleanup_locked(&mut st, false, HANDED);
                     crate::bootycall::request_adopt_live_companion(target, display_name, club.is_some());
                     tracing::info!(
                         "intimacy/flirt: reaction complete -> handed ped={target:#x} to bootycall as '{display_name}'"
@@ -1043,11 +1285,20 @@ pub unsafe fn pump_script_thread_locked(now_ms: u64) {
                             let _ = task_wander_standard_locked(target, DEFAULT_NAVMESH_FINAL_HEADING, 0);
                         }
                     }
-                    finish_cleanup_locked(&mut st, true);
+                    finish_cleanup_locked(&mut st, true, if accepted { "she said yes but may not come along" } else { "she said no" });
                 }
                 HAS_SCRIPT_WORK.store(false, Ordering::Release);
             }
         }
+    }
+}
+
+#[cfg(test)]
+pub fn sim_phase() -> &'static str {
+    match STATE.lock().unwrap().phase {
+        FlirtPhase::Idle => "idle",
+        FlirtPhase::Choosing { .. } => "choosing",
+        FlirtPhase::Reacting { .. } => "reacting",
     }
 }
 
@@ -1140,5 +1391,338 @@ mod tests {
         assert!(score_flirt_candidate(p, 0.0, Vec3::new(0.0, -2.0, 5.0)).is_none()); // behind
         assert!(score_flirt_candidate(p, 0.0, Vec3::new(0.0, 4.5, 5.0)).is_none()); // too far
         assert!(score_flirt_candidate(p, 0.0, Vec3::new(0.0, 2.0, 8.0)).is_none()); // wrong floor
+    }
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::*;
+    use crate::sim::{self, Call};
+
+    /// Her situation at the start of each case: idle world, talk just opened at t=1000.
+    fn talk(hold: bool) {
+        *STATE.lock().unwrap() = FlirtState::new();
+        HOLDING.store(false, Ordering::Release);
+        LAST_PUMP_MS.store(0, Ordering::Relaxed);
+        set_hold_enabled(hold);
+        set_enabled(true);
+        crate::native_ui::dismiss_kitchen_choice_modal();
+        for i in 0..2 {
+            sim::set_dead(i, false);
+            sim::set_in_car(i, false);
+        }
+        sim::set_pos(1, 2.0);
+        {
+            let mut st = STATE.lock().unwrap();
+            st.target_ped = sim::ped(1);
+            st.target_handle = entity_handle(sim::ped(1)).unwrap();
+            st.pending_start_flirt = true;
+        }
+        pump(1_000);
+        assert!(matches!(STATE.lock().unwrap().phase, FlirtPhase::Choosing { .. }));
+        assert_eq!(sim::blocked(1), hold);
+    }
+
+    fn pump(ms: u64) {
+        unsafe { pump_script_thread_locked(ms) };
+    }
+
+    fn phase() -> FlirtPhase {
+        STATE.lock().unwrap().phase
+    }
+
+    fn react(accepted: bool, at: u64) {
+        STATE.lock().unwrap().phase = FlirtPhase::Reacting { accepted, started_ms: at };
+    }
+
+    fn assert_free(why: &str) {
+        assert_eq!(phase(), FlirtPhase::Idle, "{why}");
+        assert!(!sim::blocked(1), "{why}: still blocked");
+        assert_eq!(sim::task(1), 0xFFFF, "{why}: not walking on");
+        assert!(STATE.lock().unwrap().hold.is_none() && !HOLDING.load(Ordering::Acquire), "{why}");
+    }
+
+    #[test]
+    fn stays_put_while_the_talk_lasts() {
+        sim::isolated("flirt::hold_tests::stays_put_while_the_talk_lasts", || {
+            talk(true);
+            // The turn lasts: no other order for as long as she stays as she is.
+            sim::take_calls();
+            for t in (1_100..12_000).step_by(100) {
+                pump(t);
+                assert_eq!(sim::task(1), crate::rva::TASK_ID_TURN_TO_FACE_ENTITY, "t={t}");
+            }
+            assert!(sim::take_calls().is_empty());
+        });
+    }
+
+    /// The user's case: she was walking, and he takes a minute to choose.
+    #[test]
+    fn a_walker_stops_when_he_talks_to_her() {
+        sim::isolated("flirt::hold_tests::a_walker_stops_when_he_talks_to_her", || {
+            for (turn_ends, clip, stand) in [(false, true, false), (true, true, false), (true, false, false), (true, true, true)] {
+                if stand {
+                    sim::plant_stand_still();
+                    crate::street_follow::sim_look_again();
+                }
+                sim::set_turn_ends(turn_ends);
+                sim::set_idle_loaded(clip);
+                sim::set_walking(1);
+                talk(true);
+                let mut far: f32 = 0.0;
+                for t in (1_100..61_000).step_by(100) {
+                    sim::step(1, 100);
+                    if t == 30_000 {
+                        // Something in the game sets her walking again.
+                        sim::set_walking(1);
+                    }
+                    tick_frame(true, false, false);
+                    pump(t);
+                    far = far.max(sim::x(1));
+                    assert!(matches!(phase(), FlirtPhase::Choosing { .. }), "ended at {t}, {far} m");
+                }
+                assert!(far <= 3.0, "{far} m");
+                sim::take_calls();
+                request_abort("test");
+                pump(61_000);
+                assert_free("cancelled");
+                assert_eq!(sim::take_calls(), [Call::Block(1, false), Call::Stop(1), Call::Wander(1)]);
+            }
+        });
+    }
+
+    #[test]
+    fn a_yes_is_not_lost_by_distance() {
+        sim::isolated("flirt::hold_tests::a_yes_is_not_lost_by_distance", || {
+            crate::street_follow::set_enabled(true);
+            crate::prompt::sim_prompts::install();
+            let yes = || {
+                talk(true);
+                react(true, 1_100);
+                *YES.lock().unwrap() = Some(("T".into(), "follows"));
+            };
+            // Pushed 7 m away while she reacts: before, that took the yes back.
+            yes();
+            for (i, x) in [3.0, 5.0, 7.0, 9.0].into_iter().enumerate() {
+                sim::set_pos(1, x);
+                tick_frame(true, false, false);
+                pump(1_200 + i as u64 * 400);
+            }
+            pump(1_100 + REACTION_ACCEPT_DURATION_MS);
+            assert!(YES.lock().unwrap().is_some(), "nothing said yet");
+            sim::take_calls();
+            unsafe {
+                crate::bootycall::pump_script_thread_locked(3_800);
+                crate::bootycall::pump_script_thread_locked(4_000);
+            }
+            assert_eq!(crate::bootycall::active_companion_ped(), Some(sim::ped(1)));
+            assert!(YES.lock().unwrap().is_none(), "said now");
+            assert!(sim::take_calls().contains(&Call::Nav(1)), "she comes to him");
+            crate::bootycall::send_companion_home();
+            for t in 0..3 {
+                unsafe { crate::bootycall::pump_script_thread_locked(5_000 + t * 30_000) };
+            }
+
+            // Too far even for that, or no longer allowed: she is free and it is said.
+            for case in 0..2 {
+                yes();
+                if case == 0 { sim::set_pos(1, 26.0) } else { sim::set_data(1, sim::Data::ChildClass) }
+                tick_frame(true, false, false);
+                pump(1_200);
+                pump(1_100 + REACTION_ACCEPT_DURATION_MS);
+                assert_free("lost");
+                assert!(YES.lock().unwrap().is_none());
+                sim::set_data(1, sim::Data::Adult);
+            }
+            // Without an answer yet the usual limit holds.
+            talk(true);
+            sim::set_pos(1, 7.0);
+            tick_frame(true, false, false);
+            assert_eq!(STATE.lock().unwrap().abort_why, "too far, limit 6.5 m");
+            pump(1_100);
+            assert_free("too far");
+        });
+    }
+
+    #[test]
+    fn gestures_are_not_cut_by_the_hold() {
+        sim::isolated("flirt::hold_tests::gestures_are_not_cut_by_the_hold", || {
+            sim::set_idle_loaded(true);
+            talk(true);
+            react(true, 1_100);
+            let mut a = PendingAnim::new(sim::ped(1), DICT_FEMALE_GESTURES, "f_pos_laugh_004");
+            a.dispatched = true;
+            STATE.lock().unwrap().target_anim = Some(a);
+            sim::take_calls();
+            pump(1_200);
+            assert!(sim::take_calls().is_empty());
+            unsafe { task_scripted_anim_locked(sim::ped(1), 1, 1, -1, 0, 0, 0.2, 0.2) };
+            sim::take_calls();
+            for t in (1_300..2_000).step_by(100) {
+                pump(t);
+            }
+            assert!(sim::take_calls().is_empty(), "left alone");
+            sim::end_task(1);
+            pump(2_100);
+            assert_eq!(sim::take_calls(), [Call::Face(1)]);
+        });
+    }
+
+    #[test]
+    fn only_adults_are_offered_started_or_handed_over() {
+        sim::isolated("flirt::hold_tests::only_adults_are_offered_started_or_handed_over", || {
+            let look = || {
+                STATE.lock().unwrap().last_scan_ms = 0;
+                tick_frame(true, false, false);
+                STATE.lock().unwrap().candidate_ped
+            };
+            set_enabled(true);
+            sim::look_at_her();
+            // The scan waits this long after the clock is first read.
+            crate::now_ms();
+            std::thread::sleep(std::time::Duration::from_millis(SCAN_INTERVAL_MS + 50));
+            assert_eq!(look(), sim::ped(1), "an adult is offered");
+            for data in sim::REFUSED {
+                sim::set_data(1, sim::Data::Adult);
+                {
+                    let mut st = STATE.lock().unwrap();
+                    st.target_ped = sim::ped(1);
+                    st.target_handle = entity_handle(sim::ped(1)).unwrap();
+                    st.pending_start_flirt = true;
+                }
+                sim::set_data(1, data);
+                pump(1_000);
+                assert_eq!(phase(), FlirtPhase::Idle, "{data:?} was started");
+                assert_eq!(look(), 0, "{data:?} was offered");
+
+                sim::set_data(1, sim::Data::Adult);
+                talk(true);
+                react(true, 1_100);
+                sim::set_data(1, data);
+                pump(1_100 + REACTION_ACCEPT_DURATION_MS);
+                assert_free("not handed over");
+            }
+        });
+    }
+
+    #[test]
+    fn every_way_out_lets_her_go() {
+        sim::isolated("flirt::hold_tests::every_way_out_lets_her_go", || {
+            talk(true);
+            STATE.lock().unwrap().pending_approach = Some(FlirtApproach::WalkAway);
+            pump(1_100);
+            assert_free("walk away");
+
+            talk(true);
+            react(false, 1_100);
+            pump(1_100 + REACTION_REJECT_DURATION_MS);
+            assert_free("rejected");
+
+            talk(true);
+            crate::native_ui::dismiss_kitchen_choice_modal();
+            pump(1_700);
+            if phase() != FlirtPhase::Idle {
+                panic!("the closed dialog did not end the talk");
+            }
+            assert_free("dialog closed");
+
+            // Seen by the frame tick, released on the next pump.
+            let by_tick: [(&str, fn(), fn()); 4] = [
+                ("Jason walked off", || sim::set_pos(1, 7.0), || {}),
+                ("Jason died", || sim::set_dead(0, true), || {}),
+                ("Jason got in a car", || sim::set_in_car(0, true), || {}),
+                ("flirting turned off", || set_enabled(false), || set_enabled(true)),
+            ];
+            for (why, break_it, mend) in by_tick {
+                talk(true);
+                break_it();
+                tick_frame(true, false, false);
+                pump(1_100);
+                assert_free(why);
+                mend();
+            }
+
+            // The same request a mission or an open phone makes.
+            talk(true);
+            request_abort("test");
+            pump(1_100);
+            assert_free("cancelled");
+        });
+    }
+
+    #[test]
+    fn dead_gone_or_seated_is_unblocked_without_new_orders() {
+        sim::isolated("flirt::hold_tests::dead_gone_or_seated_is_unblocked_without_new_orders", || {
+            for in_car in [false, true] {
+                talk(true);
+                if in_car { sim::set_in_car(1, true) } else { sim::set_dead(1, true) }
+                sim::take_calls();
+                pump(1_100);
+                assert_eq!(sim::take_calls().iter().filter(|c| **c != Call::Block(1, false)).count(), 0);
+                assert!(!sim::blocked(1) && STATE.lock().unwrap().hold.is_none());
+            }
+            // Someone else in her place is left alone.
+            talk(true);
+            sim::reuse_slot(1);
+            sim::take_calls();
+            let mut st = STATE.lock().unwrap();
+            unsafe { hold_release_locked(&mut st, "test") };
+            assert!(sim::take_calls().is_empty() && st.hold.is_none());
+        });
+    }
+
+    #[test]
+    fn a_yes_hands_her_over_or_lets_her_go() {
+        sim::isolated("flirt::hold_tests::a_yes_hands_her_over_or_lets_her_go", || {
+            // Nobody takes her: freed after the wait.
+            talk(true);
+            react(true, 1_100);
+            pump(1_100 + REACTION_ACCEPT_DURATION_MS);
+            assert_eq!(phase(), FlirtPhase::Idle);
+            assert!(sim::blocked(1), "kept for the companion code");
+            assert!(has_script_work());
+            pump(1_100 + REACTION_ACCEPT_DURATION_MS + HANDOFF_MAX_MS);
+            assert_free("not taken");
+
+            // Taken: no release, the companion code owns her from here.
+            talk(true);
+            react(true, 1_100);
+            pump(1_100 + REACTION_ACCEPT_DURATION_MS);
+            unsafe { crate::bootycall::pump_script_thread_locked(3_800) };
+            assert_eq!(crate::bootycall::active_companion_ped(), Some(sim::ped(1)));
+            sim::take_calls();
+            pump(3_900);
+            pump(9_000);
+            assert!(sim::blocked(1) && !HOLDING.load(Ordering::Acquire));
+            assert!(!sim::take_calls().contains(&Call::Wander(1)));
+        });
+    }
+
+    #[test]
+    fn switched_off_it_orders_what_it_always_did() {
+        sim::isolated("flirt::hold_tests::switched_off_it_orders_what_it_always_did", || {
+            sim::take_calls();
+            talk(false);
+            assert_eq!(sim::take_calls(), [Call::Clear(1), Call::Face(0), Call::Face(1)]);
+            sim::end_task(1);
+            pump(1_200);
+            pump(1_400);
+            assert!(sim::take_calls().is_empty());
+            request_abort("test");
+            pump(1_500);
+            assert!(sim::take_calls().is_empty());
+            assert!(!HOLDING.load(Ordering::Acquire));
+        });
+    }
+
+    #[test]
+    fn turned_off_mid_talk_still_lets_her_go() {
+        sim::isolated("flirt::hold_tests::turned_off_mid_talk_still_lets_her_go", || {
+            talk(true);
+            set_hold_enabled(false);
+            request_abort("test");
+            pump(1_100);
+            assert_free("switch turned off");
+        });
     }
 }

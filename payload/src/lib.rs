@@ -3,15 +3,26 @@
 //! Loaded automatically by `xinput1_4.dll` right before the title's entry point executes — works
 //! unmodified across LARP v1.2.2+ (NVIDIA and AMD) without ever recompiling or replacing `larp.exe`.
 
+mod double_load;
+#[cfg(test)]
+mod pause_menu_tests;
 pub(crate) mod larp_loader;
 mod self_bootstrap;
 
 use std::fs::OpenOptions;
 use std::path::PathBuf;
 use std::sync::Once;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 static INIT_ONCE: Once = Once::new();
+static LOG_ONCE: Once = Once::new();
+/// Set once `boot_note` started this run's log, so `init_logging` adds to it.
+static BOOT_NOTED: AtomicBool = AtomicBool::new(false);
+
+fn detour_check_bridge(target: usize, entry: &[u8]) -> Result<(), String> {
+    // SAFETY: the callers pass function entries inside the mapped title.
+    unsafe { larp_loader::can_detour(target, entry) }
+}
 
 fn detour_bridge(
     target: usize,
@@ -24,7 +35,7 @@ fn detour_bridge(
     unsafe { larp_loader::detour(target, entry, rip_rel, hook, original) }
 }
 
-fn init_logging() {
+fn log_path() -> PathBuf {
     let log_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(PathBuf::from))
@@ -38,14 +49,34 @@ fn init_logging() {
         .unwrap_or_else(|| PathBuf::from("."))
         .join("logs");
     let _ = std::fs::create_dir_all(&log_dir);
-    let log_path = log_dir.join("visf.log");
-    if let Ok(file) = OpenOptions::new().create(true).write(true).truncate(true).open(&log_path) {
-        let _ = tracing_subscriber::fmt()
-            .with_ansi(false)
-            .with_target(false)
-            .with_writer(std::sync::Mutex::new(file))
-            .try_init();
+    log_dir.join("visf.log")
+}
+
+/// Fork: starts this run's `visf.log` with one plain line. Runs inside `DllMain`, so it only
+/// touches the file (no `tracing`, nothing that could load a DLL).
+pub(crate) fn boot_note(text: &str) {
+    if std::fs::write(log_path(), format!("[boot] {text}\n")).is_ok() {
+        BOOT_NOTED.store(true, Ordering::Release);
     }
+}
+
+pub(crate) fn init_logging() {
+    LOG_ONCE.call_once(|| {
+        let mut options = OpenOptions::new();
+        options.create(true);
+        if BOOT_NOTED.load(Ordering::Acquire) {
+            options.append(true);
+        } else {
+            options.write(true).truncate(true);
+        }
+        if let Ok(file) = options.open(log_path()) {
+            let _ = tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_target(false)
+                .with_writer(std::sync::Mutex::new(file))
+                .try_init();
+        }
+    });
 }
 
 /// Entry point called by `xinput1_4.dll` on the title main thread right before the title starts.
@@ -58,6 +89,7 @@ pub extern "C" fn bbc_mod_init(base: usize, tls_index: u32) {
             env!("CARGO_PKG_VERSION")
         );
         bbc_mods::host::set_detour(detour_bridge);
+        bbc_mods::host::set_detour_check(detour_check_bridge);
         bbc_mods::host::set_title_tls_index(tls_index);
         intimacy::install(base);
         bbc_mods::pause_entries::install(base);

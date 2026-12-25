@@ -12,6 +12,12 @@
 //! (no lookups that could be handed a wrong object); the executable then opens its Settings
 //! screen and `crate::native_screen` fills it.
 //!
+//! Fork: with `intimacy.pause_menu` on, the menu also works when other mods hold the same places
+//! (`install_chained`): every hook goes in front of what is there and passes on whatever is not
+//! ours, and the press is taken from our own button. Reading the press at the button (its
+//! selectable behaviour, then Launch.Run) and placing the row after the ones VISE adds are taken
+//! from Custom Radio 1.9.2, `third_party/radio-native/src/pause_entries.rs` (GPL-3.0-or-later).
+//!
 //! All addresses are offsets in the supported executable; every patched function's first bytes
 //! and every patched slot's value are checked before anything is changed.
 
@@ -41,6 +47,34 @@ const SLOT_PAGE_HOST_EXIT: u32 = 0x062F_6DB0; // page host exit slot
 const EXP_PAGE_HOST_EXIT: usize = 0x057E_5970;
 const SLOT_LAUNCH_NODE_EXEC: u32 = 0x0658_E8D0; // launch node execute slot
 const EXP_LAUNCH_NODE_EXEC: usize = 0x0403_20F0;
+
+// Fork, chained menu only. The sidebar buttons' selectable behaviour receives Accept from mouse,
+// keyboard and pad; Launch.Run opens the app afterwards.
+const SLOT_SELECTABLE: u32 = 0x061B_EE38;
+const EXP_SELECTABLE: usize = 0x0232_C680;
+const SLOT_LAUNCH_RUN: u32 = 0x0658_E8B0;
+const EXP_LAUNCH_RUN: usize = 0x0403_20C0;
+/// The launch node's `[+0x28]` when the pause menu opens the Settings app.
+const ENTRY_FROM_PAUSE: u32 = 0xD174_B801;
+/// Labels VISE gives to the rows it adds to the sidebar (256 in a row).
+const VISE_ROW_LABELS: std::ops::RangeInclusive<u32> = 0x4C41_5251..=0x4C41_5350;
+/// How long a press waits for its launch.
+const PRESS_MS: u64 = 5_000;
+/// A second launch of the same app this soon after ours is still ours.
+const SAME_LAUNCH_MS: u64 = 1_000;
+
+// Fork 12: what the page host's slots really are (the class at `0x062F_6D60`; the Settings app and the launch
+// node have the same layout). +0x48 enters and builds the page; +0x50 says that the page is ready, microseconds
+// later and with everything in place (it is not the way out that `SLOT_PAGE_HOST_EXIT` is called after); +0x60
+// and +0x68 are the way out, +0x78 is another page covering this one and +0x80 this one back in sight.
+const SLOT_PAGE_LEAVE_FORCED: u32 = 0x062F_6DC0;
+const EXP_PAGE_LEAVE_FORCED: usize = 0x027D_2DF0;
+const SLOT_PAGE_LEAVE: u32 = 0x062F_6DC8;
+const EXP_PAGE_LEAVE: usize = 0x027D_2E70;
+const SLOT_PAGE_COVERED: u32 = 0x062F_6DD8;
+const EXP_PAGE_COVERED: usize = 0x027D_2F30;
+const SLOT_PAGE_BACK: u32 = 0x062F_6DE0;
+const EXP_PAGE_BACK: usize = 0x027D_2FB0;
 
 // `UI` helpers (the title's own sibling clone sequence).
 const RVA_RESOLVE_HASH: usize = 0x0001_9DA0;
@@ -114,6 +148,52 @@ static INJECT_DONE: AtomicBool = AtomicBool::new(false);
 static INJECT_TRIES: AtomicU32 = AtomicU32::new(0);
 /// Set for the rest of the run when the clone check finds a shared pointer (never insert again).
 static INJECT_DISABLED: AtomicBool = AtomicBool::new(false);
+
+/// Fork: `intimacy.pause_menu`, read once by `install`.
+static MENU_ENABLED: AtomicBool = AtomicBool::new(false);
+/// Fork: the chained menu is the one installed.
+static CHAINED: AtomicBool = AtomicBool::new(false);
+static ORIG_SELECTABLE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_LAUNCH_RUN: AtomicUsize = AtomicUsize::new(0);
+/// The press behaviours of our button and of every other sidebar button: only compared, and read
+/// for the log while the game itself is using them. Kept until the next page brings its own: an address in
+/// them says nothing by itself, the row it belongs to is looked up in the page at the press (`row_of`).
+///
+/// A button has more than one behaviour of that class (seen in the game on 22 December: two on every
+/// clone), and Accept reaches one of them only. All of them count.
+static MODS_ACCEPTS: [AtomicUsize; MAX_ACCEPTS] = [const { AtomicUsize::new(0) }; MAX_ACCEPTS];
+const MAX_ACCEPTS: usize = 8;
+const MAX_ROWS: usize = 160;
+static OTHER_ACCEPTS: [AtomicUsize; MAX_ROWS] = [const { AtomicUsize::new(0) }; MAX_ROWS];
+/// The label of the row each of `OTHER_ACCEPTS` belongs to, for the log.
+static OTHER_LABELS: [AtomicU32; MAX_ROWS] = [const { AtomicU32::new(0) }; MAX_ROWS];
+/// Presses that any row took since the landing page came up.
+static PRESSES_SEEN: AtomicU32 = AtomicU32::new(0);
+/// Lines about presses and launches written so far.
+static PRESS_LOGS: AtomicU32 = AtomicU32::new(0);
+const MAX_PRESS_LOGS: u32 = 200;
+/// What the clones look like is written down once per run, not at every pause.
+static CLONE_NOTED: AtomicBool = AtomicBool::new(false);
+/// When our button was pressed (0 = no press waiting for its launch).
+static MODS_PRESS: AtomicU64 = AtomicU64::new(0);
+static ORIG_LEAVE: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
+const LEAVE_NAMES: [&str; 4] = ["+0x60 leaves (forced)", "+0x68 leaves", "+0x78 is covered", "+0x80 is back"];
+const BACK: usize = 3;
+/// The landing page has left, or is covered, since its last setup.
+static LEFT: AtomicBool = AtomicBool::new(true);
+/// When it left with the focus on our row and no press of any row seen (0 = it did not).
+static FOCUS_LEFT: AtomicU64 = AtomicU64::new(0);
+/// When a launch was last taken as ours.
+static OUR_LAUNCH: AtomicU64 = AtomicU64::new(0);
+
+/// Fork: whether the menu is also installed next to other mods. Used at the next start.
+pub fn menu_enabled() -> bool {
+    MENU_ENABLED.load(Ordering::Acquire)
+}
+
+pub fn set_menu_enabled(on: bool) {
+    MENU_ENABLED.store(on, Ordering::Release);
+}
 
 unsafe fn lookup_live_pause_view(base: usize) -> *mut c_void {
     type ResolveHash = unsafe extern "system" fn(u32, *mut u32);
@@ -196,6 +276,14 @@ unsafe fn find_button_uitext(base: usize, node: *mut c_void, depth: u32) -> *mut
         }
     }
     std::ptr::null_mut()
+}
+
+/// Fork: every press behaviour of a sidebar button, its children's too.
+unsafe fn press_behaviours(base: usize, button: *mut c_void) -> Vec<usize> {
+    let mut all = Vec::new();
+    unsafe { collect_behaviours(base, button, 0, &mut all) };
+    all.retain(|&b| unsafe { *(b as *const usize) } == base + VT_BUTTON_ACTION_BEH);
+    all
 }
 
 /// The button-action and focus behaviours of a sidebar button (`[w+0x78]` = behaviour set:
@@ -425,6 +513,9 @@ unsafe fn behaviour_alias_check(base: usize, src: *mut c_void, clone: *mut c_voi
                 }
             }
         }
+        if CLONE_NOTED.load(Ordering::Acquire) {
+            continue;
+        }
         for off in (0x30..0x100).step_by(8) {
             let v = read(c, off);
             if v != 0 && v == read(s, off) && v % 8 == 0 && v >= 0x1_0000_0000 && v < 0x8_0000_0000 && !image.contains(&v) {
@@ -511,7 +602,9 @@ unsafe fn clone_settings_button(
     }
 
     // F3: no other owned pointer may be shared with the live Settings button.
-    if let Some((depth, off)) = unsafe { clone_alias_check(base, settings_btn, cloned, 0) } {
+    let shared = unsafe { clone_alias_check(base, settings_btn, cloned, 0) };
+    CLONE_NOTED.store(true, Ordering::Release);
+    if let Some((depth, off)) = shared {
         tracing::warn!(
             depth,
             field = format_args!("{off:#x}"),
@@ -764,6 +857,9 @@ unsafe fn inject_entries(base: usize) -> bool {
     };
     let mut settings: Option<(u32, *mut c_void, *mut c_void)> = None;
     let mut present = [std::ptr::null_mut::<c_void>(); ENTRIES.len()];
+    let chained = CHAINED.load(Ordering::Acquire);
+    let (mut last_vise, mut vise_rows) = (None, 0u32);
+    let mut others: Vec<(usize, u32)> = Vec::new();
     for i in 0..count as usize {
         let child = unsafe { *children.add(i) };
         if child.is_null() || unsafe { *(child as *const usize) } != base + VT_SIDEBAR_BUTTON {
@@ -777,15 +873,28 @@ unsafe fn inject_entries(base: usize) -> bool {
         if label == HASH_SETTINGS_LABEL {
             settings = Some((i as u32, child, text));
         }
+        if VISE_ROW_LABELS.contains(&label) {
+            last_vise = Some(i as u32);
+            vise_rows += 1;
+        }
         for (k, (hash, _)) in ENTRIES.iter().enumerate() {
             if label == *hash {
                 present[k] = child;
             }
         }
+        if chained && label != HASH_MODS {
+            others.extend(unsafe { press_behaviours(base, child) }.into_iter().map(|b| (b, label)));
+        }
     }
     let Some((settings_idx, settings_btn, settings_text)) = settings else {
         return false;
     };
+    if chained {
+        // VISE finds its rows again by their place after Settings, so ours goes behind them.
+        let at = settings_idx.max(last_vise.unwrap_or(0)) + 1;
+        unsafe { bind_button(base, stack_panel, settings_btn, settings_text, present[0], at, vise_rows, &others) };
+        return true;
+    }
     // The sidebar's focus group behaviour (the list panel's own behaviour set, exact vtable).
     let mut panel_behs = Vec::new();
     unsafe { collect_own_behaviours(stack_panel, &mut panel_behs) };
@@ -857,6 +966,173 @@ unsafe fn inject_entries(base: usize) -> bool {
         "pause_menu: Mod Settings entry ready below Settings"
     );
     true
+}
+
+/// Fork, chained menu: adds our button at `at` unless it is there, and learns the press behaviours.
+#[allow(clippy::too_many_arguments)]
+unsafe fn bind_button(
+    base: usize,
+    stack_panel: *mut c_void,
+    settings_btn: *mut c_void,
+    settings_text: *mut c_void,
+    present: *mut c_void,
+    at: u32,
+    vise_rows: u32,
+    others: &[(usize, u32)],
+) {
+    let mut button = present;
+    if button.is_null() {
+        if switches::groups().is_empty() || INJECT_DISABLED.load(Ordering::Acquire) {
+            return;
+        }
+        button = unsafe { clone_settings_button(base, stack_panel, settings_btn, settings_text, HASH_MODS, at) };
+        if button.is_null() {
+            return;
+        }
+    }
+    let mut ours = unsafe { press_behaviours(base, button) };
+    let found = ours.len();
+    // One that another row has too would take that row's presses.
+    ours.retain(|b| !others.iter().any(|o| o.0 == *b));
+    ours.truncate(MAX_ACCEPTS);
+    for i in 0..MAX_ROWS {
+        // Not one row's behaviour with another row's label.
+        OTHER_ACCEPTS[i].store(0, Ordering::Release);
+        OTHER_LABELS[i].store(others.get(i).map_or(0, |o| o.1), Ordering::Release);
+        OTHER_ACCEPTS[i].store(others.get(i).map_or(0, |o| o.0), Ordering::Release);
+    }
+    // The same page asked again keeps its press; a new one, also at the addresses of the last, starts clean.
+    let same = !LEFT.swap(false, Ordering::AcqRel) && ours.first().is_some_and(|&b| b == MODS_ACCEPTS[0].load(Ordering::Acquire));
+    if !same {
+        MODS_PRESS.store(0, Ordering::Release);
+        FOCUS_LEFT.store(0, Ordering::Release);
+        PRESSES_SEEN.store(0, Ordering::Release);
+    }
+    for (i, slot) in MODS_ACCEPTS.iter().enumerate() {
+        slot.store(ours.get(i).copied().unwrap_or(0), Ordering::Release);
+    }
+    // For when no press is seen at all: what the sidebar has the focus on when it closes.
+    unsafe { note_focus(base, stack_panel, settings_btn, button) };
+    if same {
+        return;
+    }
+    if ours.is_empty() {
+        tracing::warn!(found, "pause_menu: the Mod Settings button has no press of its own; only the sidebar's focus can tell it");
+        return;
+    }
+    tracing::info!(
+        row = at,
+        vise_rows,
+        presses = ours.len(),
+        found,
+        other_presses = others.len(),
+        focus_group = FOCUS_GROUP.load(Ordering::Acquire) != 0,
+        "pause_menu: Mod Settings button ready after the other settings rows"
+    );
+}
+
+/// Fork: learns what `focused_button` needs to tell our row from the others.
+unsafe fn note_focus(base: usize, stack_panel: *mut c_void, settings_btn: *mut c_void, button: *mut c_void) {
+    let mut panel = Vec::new();
+    unsafe { collect_own_behaviours(stack_panel, &mut panel) };
+    FOCUS_GROUP.store(focus_group_of(base, panel), Ordering::Release);
+    let mut keys = KEYS.lock().unwrap_or_else(|e| e.into_inner());
+    for (slot, b) in keys.iter_mut().zip([button, settings_btn]) {
+        slot.clear();
+        unsafe { collect_keys(base, b, 0, slot) };
+    }
+    // A key both have tells nothing.
+    let [ours, stock] = &mut *keys;
+    ours.retain(|k| !stock.contains(k));
+}
+
+fn focus_group_of(base: usize, behaviours: Vec<usize>) -> usize {
+    behaviours.into_iter().find(|&b| unsafe { *(b as *const usize) } == base + VT_SP_FOCUS_GROUP).unwrap_or(0)
+}
+
+/// Fork: the row the sidebar has the focus on, in the page as it is now. None = the page is not there.
+unsafe fn focus_now(base: usize) -> Option<(u32, String)> {
+    let view = unsafe { lookup_live_pause_view(base) };
+    let panel = unsafe { find_sidebar_stack_panel(base, view, 0) };
+    if panel.is_null() {
+        return None;
+    }
+    let mut own = Vec::new();
+    unsafe { collect_own_behaviours(panel, &mut own) };
+    FOCUS_GROUP.store(focus_group_of(base, own), Ordering::Release);
+    Some(unsafe { focused_button(base) })
+}
+
+/// Fork: whose press behaviour an address is.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Row {
+    /// There is no landing page to look in.
+    NoPage,
+    /// The page has no row with it.
+    None,
+    Labelled(u32),
+}
+
+/// Fork: looks the behaviour up in the page as it is now, so an address used again by another button is that one's.
+unsafe fn row_of(base: usize, behaviour: usize) -> Row {
+    let view = unsafe { lookup_live_pause_view(base) };
+    let panel = unsafe { find_sidebar_stack_panel(base, view, 0) };
+    if panel.is_null() {
+        return Row::NoPage;
+    }
+    let Some((count, children)) = (unsafe { container_children(base, panel) }) else { return Row::None };
+    for i in 0..count as usize {
+        let child = unsafe { *children.add(i) };
+        if child.is_null()
+            || unsafe { *(child as *const usize) } != base + VT_SIDEBAR_BUTTON
+            || !unsafe { press_behaviours(base, child) }.contains(&behaviour)
+        {
+            continue;
+        }
+        let text = unsafe { find_button_uitext(base, child, 0) };
+        return Row::Labelled(if text.is_null() { 0 } else { unsafe { *((text as usize + 0x198) as *const u32) } });
+    }
+    Row::None
+}
+
+const FOCUS_NAMES: [&str; 4] = ["none", "Mod Settings", "stock Settings", "another row"];
+
+/// Fork: the landing page leaves or is covered. If no row took a press that was seen, the row in focus is the one
+/// that was used, if any was: kept for a launch right after. Nothing here takes a press away.
+unsafe fn note_leave(which: usize) {
+    if which == BACK {
+        // The same rows again, and a new choice.
+        MODS_PRESS.store(0, Ordering::Release);
+        FOCUS_LEFT.store(0, Ordering::Release);
+        PRESSES_SEEN.store(0, Ordering::Release);
+        LEFT.store(false, Ordering::Release);
+        if press_log() {
+            tracing::info!(slot = LEAVE_NAMES[which], "pause_menu: the landing page is in sight again");
+        }
+        return;
+    }
+    let seen = PRESSES_SEEN.load(Ordering::Acquire);
+    let focus = unsafe { focus_now(IMAGE_BASE.load(Ordering::Acquire)) };
+    if seen == 0 && focus.as_ref().is_some_and(|f| f.0 == 1) {
+        FOCUS_LEFT.store(now_ms().max(1), Ordering::Release);
+    }
+    LEFT.store(true, Ordering::Release);
+    INJECT_TRIES.store(0, Ordering::Release);
+    if press_log() {
+        let (code, detail) = focus.unwrap_or((0, "the page is not there".into()));
+        tracing::info!(
+            slot = LEAVE_NAMES[which],
+            presses_seen = seen,
+            our_press_waiting = MODS_PRESS.load(Ordering::Acquire) != 0,
+            focus = FOCUS_NAMES[code as usize],
+            detail = %detail,
+            "pause_menu: the landing page goes"
+        );
+    }
+}
+
+fn press_log() -> bool {
+    PRESS_LOGS.fetch_add(1, Ordering::AcqRel) < MAX_PRESS_LOGS
 }
 
 /// Texts mods serve through the game's own text lookup: their own label hashes, or a stock key a mod overrides for
@@ -943,11 +1219,15 @@ unsafe extern "system" fn hook_text_lookup(ctx: *mut c_void, hash: u32, flag: u3
     {
         return t.as_ptr();
     }
-    if hash == HASH_MODS {
-        return c"Mod Settings".as_ptr();
-    }
-    if let Some(text) = crate::native_screen::text_for(hash) {
-        return text;
+    // Our menu's own texts, only while the menu is ours (see `install_labels_only`).
+    if IMAGE_BASE.load(Ordering::Acquire) != 0 {
+        if hash == HASH_MODS {
+            // Fork 13: upstream says "Mod Settings".
+            return c"VISF Settings".as_ptr();
+        }
+        if let Some(text) = crate::native_screen::text_for(hash) {
+            return text;
+        }
     }
     type Orig = unsafe extern "system" fn(*mut c_void, u32, u32) -> *const c_char;
     let orig: Orig = unsafe { std::mem::transmute(ORIG_TEXT_LOOKUP.load(Ordering::Acquire)) };
@@ -970,6 +1250,18 @@ unsafe extern "system" fn hook_page_enter(host: *mut c_void, a1: usize, a2: usiz
     if page != PAUSE_LANDING_PAGE_KEY {
         return ret;
     }
+    if CHAINED.load(Ordering::Acquire) {
+        // Each setup of the landing page can bring new widgets: look every time, add only once.
+        let setup_done = unsafe { *((host as usize + 0x181) as *const u8) } != 0;
+        if setup_done && INJECT_TRIES.load(Ordering::Acquire) < INJECT_MAX_TRIES {
+            if unsafe { inject_entries(base) } {
+                INJECT_TRIES.store(0, Ordering::Release);
+            } else if INJECT_TRIES.fetch_add(1, Ordering::AcqRel) == 0 {
+                tracing::warn!("pause_menu: Settings row not found on the landing page; Mod Settings not added yet");
+            }
+        }
+        return ret;
+    }
     if !PAUSE_LANDING_ACTIVE.swap(true, Ordering::AcqRel) {
         INJECT_DONE.store(false, Ordering::Release);
         INJECT_TRIES.store(0, Ordering::Release);
@@ -990,7 +1282,24 @@ unsafe extern "system" fn hook_page_enter(host: *mut c_void, a1: usize, a2: usiz
 
 /// `page host exit slot`: the landing page leaves.
 unsafe extern "system" fn hook_page_exit(host: *mut c_void, a1: usize, a2: usize, a3: usize) -> usize {
-    if !host.is_null() && unsafe { *((host as usize + 0x188) as *const u32) } == PAUSE_LANDING_PAGE_KEY {
+    if CHAINED.load(Ordering::Acquire) {
+        if IMAGE_BASE.load(Ordering::Acquire) != 0
+            && !host.is_null()
+            && unsafe { *((host as usize + 0x188) as *const u32) } == PAUSE_LANDING_PAGE_KEY
+        {
+            // Not the way out: the page is ready, with its buttons just made. Nothing is forgotten. If they were
+            // not all there a moment ago, they are now.
+            if INJECT_TRIES.load(Ordering::Acquire) != 0 && unsafe { inject_entries(IMAGE_BASE.load(Ordering::Acquire)) } {
+                INJECT_TRIES.store(0, Ordering::Release);
+            }
+            if HOST_LOGS.fetch_add(1, Ordering::AcqRel) < 40 {
+                tracing::info!(
+                    button = MODS_ACCEPTS[0].load(Ordering::Acquire) != 0,
+                    "pause_menu: landing page ready (+0x50); the buttons are kept"
+                );
+            }
+        }
+    } else if !host.is_null() && unsafe { *((host as usize + 0x188) as *const u32) } == PAUSE_LANDING_PAGE_KEY {
         if HOST_LOGS.fetch_add(1, Ordering::AcqRel) < 40 {
             tracing::info!(host = format_args!("{:#x}", host as usize), "pause_menu: landing page host +0x50");
         }
@@ -1093,6 +1402,304 @@ unsafe extern "system" fn hook_launch_node_exec(node: *mut c_void, a1: usize, a2
     unsafe { orig(node, a1, a2, a3) }
 }
 
+/// Fork: the ways out of the page host (`ORIG_LEAVE`, `LEAVE_NAMES`).
+unsafe fn leave(which: usize, host: *mut c_void, a1: usize, a2: usize, a3: usize) -> usize {
+    if IMAGE_BASE.load(Ordering::Acquire) != 0
+        && !host.is_null()
+        && unsafe { *((host as usize + 0x188) as *const u32) } == PAUSE_LANDING_PAGE_KEY
+    {
+        unsafe { note_leave(which) };
+    }
+    type Orig = unsafe extern "system" fn(*mut c_void, usize, usize, usize) -> usize;
+    let orig: Orig = unsafe { std::mem::transmute(ORIG_LEAVE[which].load(Ordering::Acquire)) };
+    unsafe { orig(host, a1, a2, a3) }
+}
+unsafe extern "system" fn hook_leave_forced(host: *mut c_void, a1: usize, a2: usize, a3: usize) -> usize {
+    unsafe { leave(0, host, a1, a2, a3) }
+}
+unsafe extern "system" fn hook_leave(host: *mut c_void, a1: usize, a2: usize, a3: usize) -> usize {
+    unsafe { leave(1, host, a1, a2, a3) }
+}
+unsafe extern "system" fn hook_covered(host: *mut c_void, a1: usize, a2: usize, a3: usize) -> usize {
+    unsafe { leave(2, host, a1, a2, a3) }
+}
+unsafe extern "system" fn hook_back(host: *mut c_void, a1: usize, a2: usize, a3: usize) -> usize {
+    unsafe { leave(BACK, host, a1, a2, a3) }
+}
+
+/// Marks or clears our press around the button's own handling: the launch can happen inside it or
+/// later. A message the button does not take (returns 0) leaves things as they were.
+fn dispatch_press(press: &AtomicU64, mods: bool, dispatch: impl FnOnce() -> u32) -> u32 {
+    let mark = if mods { now_ms().max(1) } else { 0 };
+    let prev = press.swap(mark, Ordering::AcqRel);
+    let handled = dispatch();
+    if handled == 0 {
+        let _ = press.compare_exchange(mark, prev, Ordering::AcqRel, Ordering::Acquire);
+    }
+    handled
+}
+
+/// Fork: `selectable slot`: a sidebar button receives a message (Accept among them).
+unsafe extern "system" fn hook_selectable(action: *mut c_void, message: *mut c_void, a2: usize, a3: usize) -> u32 {
+    type Orig = unsafe extern "system" fn(*mut c_void, *mut c_void, usize, usize) -> u32;
+    let orig: Orig = unsafe { std::mem::transmute(ORIG_SELECTABLE.load(Ordering::Acquire)) };
+    let a = action as usize;
+    if a == 0 {
+        return unsafe { orig(action, message, a2, a3) };
+    }
+    let base = IMAGE_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return unsafe { orig(action, message, a2, a3) };
+    }
+    let mut mine = MODS_ACCEPTS.iter().position(|s| s.load(Ordering::Acquire) == a);
+    let mut other = if mine.is_some() { None } else { OTHER_ACCEPTS.iter().position(|s| s.load(Ordering::Acquire) == a) };
+    if mine.is_some() {
+        // The address was ours when the page was made. It counts if it still is.
+        let row = unsafe { row_of(base, a) };
+        let ours = row == Row::Labelled(HASH_MODS) || (row == Row::NoPage && !LEFT.load(Ordering::Acquire));
+        if !ours {
+            mine = None;
+            if press_log() {
+                tracing::info!(?row, "pause_menu: a button at the address of ours is not ours any more");
+            }
+        }
+    } else if other.is_some() && LEFT.load(Ordering::Acquire) {
+        // The page is on its way out: what its rows still get, or a button made since at that address, is no choice.
+        other = None;
+    }
+    if mine.is_none() && other.is_none() {
+        let handled = unsafe { orig(action, message, a2, a3) };
+        // A row the page made after we looked: found in the page itself.
+        if handled != 0 && !LEFT.load(Ordering::Acquire) {
+            let row = unsafe { row_of(base, a) };
+            if let Row::Labelled(label) = row {
+                PRESSES_SEEN.fetch_add(1, Ordering::AcqRel);
+                MODS_PRESS.store(if label == HASH_MODS { now_ms().max(1) } else { 0 }, Ordering::Release);
+            }
+            if press_log() {
+                tracing::info!(?row, handled, "pause_menu: a button we had not noted took a message");
+            }
+        }
+        return handled;
+    }
+    // Which message it waits for and what it sends on: read before, as the press may close the page.
+    let (waits_for, sends) = unsafe { (*((a + 0x98) as *const u32), *((a + 0xA0) as *const u32)) };
+    let label = other.map_or(HASH_MODS, |i| OTHER_LABELS[i].load(Ordering::Acquire));
+    let handled = dispatch_press(&MODS_PRESS, mine.is_some(), || unsafe { orig(action, message, a2, a3) });
+    if handled != 0 {
+        PRESSES_SEEN.fetch_add(1, Ordering::AcqRel);
+        if press_log() {
+            if let Some(i) = mine {
+                tracing::info!(
+                    behaviour = i,
+                    message = format_args!("{waits_for:#x}"),
+                    sends = format_args!("{sends:#x}"),
+                    handled,
+                    "pause_menu: Mod Settings pressed"
+                );
+            } else {
+                tracing::info!(
+                    row = format_args!("{label:#x}"),
+                    settings = label == HASH_SETTINGS_LABEL,
+                    vise = VISE_ROW_LABELS.contains(&label),
+                    message = format_args!("{waits_for:#x}"),
+                    sends = format_args!("{sends:#x}"),
+                    handled,
+                    "pause_menu: another row pressed: not ours"
+                );
+            }
+        }
+    }
+    handled
+}
+
+fn take_press(press: &AtomicU64, app: u32, entry: u32, now: u64) -> bool {
+    let at = press.swap(0, Ordering::AcqRel);
+    app == APP_HASH_SETTINGS_MENU && entry == ENTRY_FROM_PAUSE && at != 0 && now.saturating_sub(at) <= PRESS_MS
+}
+
+/// Fork: whether the sidebar has the focus on our row, now or, if it is gone already, when it left (`left`).
+unsafe fn used_by_focus(base: usize, left: u64, now: u64) -> bool {
+    match unsafe { focus_now(base) } {
+        Some((code @ 1..=3, _)) => code == 1,
+        _ => left != 0 && now.saturating_sub(left) <= PRESS_MS,
+    }
+}
+
+/// Fork: `Launch.Run slot`: an app opens. Only our own request is set or cleared; another mod's
+/// stays as that mod left it.
+unsafe extern "system" fn hook_launch_run(node: *mut c_void, a1: usize, a2: usize, a3: usize) -> usize {
+    if !node.is_null() && IMAGE_BASE.load(Ordering::Acquire) != 0 {
+        let app = unsafe { *((node as usize + 0x20) as *const u32) };
+        let entry = unsafe { *((node as usize + 0x28) as *const u32) };
+        let (at, now) = (MODS_PRESS.load(Ordering::Acquire), now_ms());
+        let seen = PRESSES_SEEN.load(Ordering::Acquire);
+        let mut mods = take_press(&MODS_PRESS, app, entry, now);
+        let mut why = "its button was pressed";
+        if app == APP_HASH_SETTINGS_MENU && entry == ENTRY_FROM_PAUSE {
+            use crate::native_screen as ns;
+            let left = FOCUS_LEFT.swap(0, Ordering::AcqRel);
+            if !mods && seen == 0 && unsafe { used_by_focus(IMAGE_BASE.load(Ordering::Acquire), left, now) } {
+                (mods, why) = (true, "no press of any row was seen and the focus is on ours");
+            }
+            let before = OUR_LAUNCH.load(Ordering::Acquire);
+            if !mods && before != 0 && now.saturating_sub(before) <= SAME_LAUNCH_MS && at == 0 && ns::waiting() {
+                (mods, why) = (true, "the same launch again");
+            }
+            // Used: another launch needs a choice of its own.
+            PRESSES_SEEN.store(0, Ordering::Release);
+            OUR_LAUNCH.store(if mods { now.max(1) } else { 0 }, Ordering::Release);
+        }
+        if mods {
+            tracing::info!(why, our_press_ms_ago = ?(at != 0).then(|| now.saturating_sub(at)), "pause_menu: opening the native Mod Settings screen");
+        } else if (app == APP_HASH_SETTINGS_MENU || at != 0) && press_log() {
+            tracing::info!(
+                presses_seen = seen,
+                app = format_args!("{app:#x}"),
+                entry = format_args!("{entry:#x}"),
+                from_pause = entry == ENTRY_FROM_PAUSE,
+                our_press_ms_ago = ?(at != 0).then(|| now.saturating_sub(at)),
+                "pause_menu: an app opens as it is: no press of ours is waiting for it"
+            );
+        }
+        if app == APP_HASH_SETTINGS_MENU {
+            use crate::native_screen as ns;
+            ns::request(if mods { ns::SCREEN_MODS } else { ns::SCREEN_NONE });
+        }
+    }
+    type Orig = unsafe extern "system" fn(*mut c_void, usize, usize, usize) -> usize;
+    let orig: Orig = unsafe { std::mem::transmute(ORIG_LAUNCH_RUN.load(Ordering::Acquire)) };
+    unsafe { orig(node, a1, a2, a3) }
+}
+
+/// Fork: how many of the three settings-screen functions no longer hold their stock bytes.
+pub fn settings_functions_hooked(base: usize) -> usize {
+    use crate::native_screen as ns;
+    [
+        (ns::RVA_FILL_TABS, ns::PROLOGUE_FILL_TABS),
+        (ns::RVA_FILL_ROWS, ns::PROLOGUE_FILL_ROWS),
+        (ns::RVA_SCREEN_UPDATE, ns::PROLOGUE_SCREEN_UPDATE),
+    ]
+    .iter()
+    // SAFETY: the executable is mapped at `base`; reading its code bytes.
+    .filter(|(rva, stock)| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, stock.len()) } != *stock)
+    .count()
+}
+
+fn hook_text(base: usize) -> Result<(), String> {
+    crate::host::detour(base + RVA_TEXT_LOOKUP, PROLOGUE_TEXT_LOOKUP, hook_text_lookup as *const () as usize, &ORIG_TEXT_LOOKUP)
+}
+
+/// Fork: another mod holds part of the pause menu, so ours is left out, but the texts that the
+/// gameplay mods register (`set_label`: phone apps, prompts) still need the text lookup.
+fn install_labels_only(base: usize) {
+    match hook_text(base) {
+        Ok(()) => tracing::info!("pause entries: Mod Settings menu left out; the mods' own texts are active"),
+        Err(e) => tracing::warn!("pause entries: Mod Settings menu left out and the mods' own texts are missing: {e}"),
+    }
+}
+
+/// Fork: installs the menu in front of whatever holds its places. Everything is checked before the
+/// first change, the hooks do nothing until all of them are in, and a failure takes them out again.
+fn install_chained(base: usize) {
+    use crate::native_screen as ns;
+    let slots: [(&str, u32, usize, usize, &AtomicUsize); 9] = [
+        ("page enter", SLOT_PAGE_HOST_ENTER, EXP_PAGE_HOST_ENTER, hook_page_enter as *const () as usize, &ORIG_PAGE_HOST_ENTER),
+        ("page ready", SLOT_PAGE_HOST_EXIT, EXP_PAGE_HOST_EXIT, hook_page_exit as *const () as usize, &ORIG_PAGE_HOST_EXIT),
+        ("page leaves (forced)", SLOT_PAGE_LEAVE_FORCED, EXP_PAGE_LEAVE_FORCED, hook_leave_forced as *const () as usize, &ORIG_LEAVE[0]),
+        ("page leaves", SLOT_PAGE_LEAVE, EXP_PAGE_LEAVE, hook_leave as *const () as usize, &ORIG_LEAVE[1]),
+        ("page covered", SLOT_PAGE_COVERED, EXP_PAGE_COVERED, hook_covered as *const () as usize, &ORIG_LEAVE[2]),
+        ("page back", SLOT_PAGE_BACK, EXP_PAGE_BACK, hook_back as *const () as usize, &ORIG_LEAVE[BACK]),
+        ("button press", SLOT_SELECTABLE, EXP_SELECTABLE, hook_selectable as *const () as usize, &ORIG_SELECTABLE),
+        ("app launch", SLOT_LAUNCH_RUN, EXP_LAUNCH_RUN, hook_launch_run as *const () as usize, &ORIG_LAUNCH_RUN),
+        ("settings-app exit", ns::SLOT_SETTINGS_APP_EXIT, ns::EXP_SETTINGS_APP_EXIT, ns::hook_settings_app_exit as *const () as usize, &ns::ORIG_SETTINGS_APP_EXIT),
+    ];
+    let functions: [(&str, usize, &[u8], usize, &AtomicUsize); 3] = [
+        ("settings tabs", ns::RVA_FILL_TABS, ns::PROLOGUE_FILL_TABS, ns::hook_fill_tabs as *const () as usize, &ns::ORIG_FILL_TABS),
+        ("settings rows", ns::RVA_FILL_ROWS, ns::PROLOGUE_FILL_ROWS, ns::hook_fill_rows as *const () as usize, &ns::ORIG_FILL_ROWS),
+        ("settings update", ns::RVA_SCREEN_UPDATE, ns::PROLOGUE_SCREEN_UPDATE, ns::hook_screen_update as *const () as usize, &ns::ORIG_SCREEN_UPDATE),
+    ];
+
+    let mut taken: Vec<&str> = Vec::new();
+    for (name, slot, expected, hook, _) in slots {
+        // SAFETY: the slot lies inside the mapped executable.
+        let now = unsafe { crate::host::read_slot(base + slot as usize) };
+        if now == hook || !crate::host::is_code(now) {
+            tracing::warn!("pause entries: {name} slot holds {now:#x}, which cannot be chained");
+            return install_labels_only(base);
+        }
+        if now != base + expected {
+            taken.push(name);
+        }
+    }
+    for (name, rva, entry, _, _) in functions {
+        if let Err(e) = crate::host::detour_check(base + rva, entry) {
+            tracing::warn!("pause entries: {name} cannot be chained: {e}");
+            return install_labels_only(base);
+        }
+        // SAFETY: the executable is mapped at `base`; reading its code bytes.
+        if unsafe { std::slice::from_raw_parts((base + rva) as *const u8, entry.len()) } != entry {
+            taken.push(name);
+        }
+    }
+    if taken.len() == slots.len() + functions.len() {
+        // Nothing left that proves this is the supported executable.
+        tracing::warn!("pause entries: every place is held by other mods, the game version cannot be checked");
+        return install_labels_only(base);
+    }
+
+    if let Err(e) = hook_text(base) {
+        tracing::warn!("pause entries: failed to hook the text lookup: {e}; nothing installed");
+        return;
+    }
+    let undo = |swapped: &[(u32, usize, usize)], detoured: &[(usize, &'static [u8], usize)]| {
+        for &(rva, entry, before) in detoured.iter().rev() {
+            // A second detour on the same function repoints ours: straight to what was there.
+            if let Err(e) = crate::host::detour(base + rva, entry, before, &AtomicUsize::new(0)) {
+                tracing::warn!("pause entries: {rva:#x} keeps an inactive hook: {e}");
+            }
+        }
+        for &(slot, before, hook) in swapped.iter().rev() {
+            let at = base + slot as usize;
+            // SAFETY: a checked slot of the mapped executable.
+            unsafe {
+                if crate::host::read_slot(at) == hook {
+                    let _ = crate::host::write_slot(at, before);
+                }
+            }
+        }
+        tracing::warn!("pause entries: Mod Settings menu left out; the mods' own texts are active");
+    };
+    let mut swapped: Vec<(u32, usize, usize)> = Vec::new();
+    let mut detoured: Vec<(usize, &'static [u8], usize)> = Vec::new();
+    for (name, slot, _, hook, orig) in slots {
+        let at = base + slot as usize;
+        // SAFETY: checked above; the original is stored before the hook can run.
+        let before = unsafe { crate::host::read_slot(at) };
+        orig.store(before, Ordering::Release);
+        if let Err(e) = unsafe { crate::host::write_slot(at, hook) } {
+            tracing::warn!("pause entries: failed to hook {name}: {e}");
+            return undo(&swapped, &detoured);
+        }
+        swapped.push((slot, before, hook));
+    }
+    for (name, rva, entry, hook, orig) in functions {
+        if let Err(e) = crate::host::detour(base + rva, entry, hook, orig) {
+            tracing::warn!("pause entries: failed to hook {name}: {e}");
+            return undo(&swapped, &detoured);
+        }
+        detoured.push((rva, entry, orig.load(Ordering::Acquire)));
+    }
+    CHAINED.store(true, Ordering::Release);
+    ns::init(base);
+    IMAGE_BASE.store(base, Ordering::Release);
+    tracing::info!(
+        mod_tabs = switches::groups().len(),
+        shared = %if taken.is_empty() { "none".to_owned() } else { taken.join(", ") },
+        "pause entries: Mod Settings menu on, 13/13 hooks placed"
+    );
+}
+
 /// Installs the pause-menu entries for the executable mapped at `base` (call once, after the
 /// host's detour helper was given with `crate::host::set_detour`, before the executable runs).
 /// `BBC_PAUSE_ENTRIES=0` turns them off.
@@ -1100,11 +1707,14 @@ pub fn install(base: usize) {
     if std::env::var_os("BBC_PAUSE_ENTRIES").is_some_and(|v| v == "0") {
         return;
     }
+    if menu_enabled() {
+        return install_chained(base);
+    }
     // SAFETY: the executable is mapped at `base`; reading its code bytes.
     let actual = unsafe { std::slice::from_raw_parts((base + RVA_TEXT_LOOKUP) as *const u8, PROLOGUE_TEXT_LOOKUP.len()) };
     if actual != PROLOGUE_TEXT_LOOKUP {
-        tracing::warn!("pause entries: text lookup entry bytes differ (unsupported executable); nothing installed");
-        return;
+        // Fork: a known kind of detour is chained; `detour` refuses anything else.
+        tracing::info!("pause entries: text lookup already changed ({actual:02x?}); chaining in front of it");
     }
     let slots: [(&str, u32, usize, usize, &AtomicUsize); 3] = [
         ("page enter", SLOT_PAGE_HOST_ENTER, EXP_PAGE_HOST_ENTER, hook_page_enter as *const () as usize, &ORIG_PAGE_HOST_ENTER),
@@ -1115,8 +1725,8 @@ pub fn install(base: usize) {
         // SAFETY: the slot lies inside the mapped executable.
         let v = unsafe { crate::host::read_slot(base + slot as usize) };
         if v != base + expected {
-            tracing::warn!("pause entries: {name} slot holds {v:#x}, not the expected function; nothing installed");
-            return;
+            tracing::warn!("pause entries: {name} slot holds {v:#x}, not the expected function");
+            return install_labels_only(base);
         }
     }
     use crate::native_screen as ns;
@@ -1129,14 +1739,19 @@ pub fn install(base: usize) {
         // SAFETY: the executable is mapped at `base`; reading its code bytes.
         let actual = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, expected.len()) };
         if actual != expected {
-            tracing::warn!("pause entries: {name} entry bytes differ; nothing installed");
-            return;
+            tracing::warn!("pause entries: {name} entry bytes differ");
+            return install_labels_only(base);
         }
     }
     // SAFETY: the slot lies inside the mapped executable.
     let exit_slot = unsafe { crate::host::read_slot(base + ns::SLOT_SETTINGS_APP_EXIT as usize) };
     if exit_slot != base + ns::EXP_SETTINGS_APP_EXIT {
-        tracing::warn!("pause entries: settings-app exit slot holds {exit_slot:#x}; nothing installed");
+        tracing::warn!("pause entries: settings-app exit slot holds {exit_slot:#x}");
+        return install_labels_only(base);
+    }
+    // Fork: before the other hooks, so a text lookup that cannot be chained leaves nothing half placed.
+    if let Err(e) = hook_text(base) {
+        tracing::warn!("pause entries: failed to hook the text lookup: {e}; nothing installed");
         return;
     }
     IMAGE_BASE.store(base, Ordering::Release);
@@ -1151,10 +1766,6 @@ pub fn install(base: usize) {
     // SAFETY: verified slot above; no executable threads run yet.
     if let Err(e) = unsafe { crate::host::write_slot(base + ns::SLOT_SETTINGS_APP_EXIT as usize, ns::hook_settings_app_exit as *const () as usize) } {
         tracing::warn!("pause entries: failed to hook the settings-app exit: {e}");
-        return;
-    }
-    if let Err(e) = crate::host::detour(base + RVA_TEXT_LOOKUP, PROLOGUE_TEXT_LOOKUP, hook_text_lookup as *const () as usize, &ORIG_TEXT_LOOKUP) {
-        tracing::warn!("pause entries: failed to hook the text lookup: {e}");
         return;
     }
     let mut placed = 5;
@@ -1173,4 +1784,30 @@ pub fn install(base: usize) {
         placed += 1;
     }
     tracing::info!(mod_tabs = switches::groups().len(), "pause entries: {placed}/8 hooks placed");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_press_is_kept_only_for_its_own_launch() {
+        let press = AtomicU64::new(0);
+        assert_eq!(dispatch_press(&press, true, || 0), 0);
+        assert_eq!(press.load(Ordering::Acquire), 0, "a message that is no press leaves no mark");
+        dispatch_press(&press, true, || 1);
+        let at = press.load(Ordering::Acquire);
+        assert_ne!(at, 0);
+        dispatch_press(&press, false, || 0);
+        assert_eq!(press.load(Ordering::Acquire), at);
+        assert!(take_press(&press, APP_HASH_SETTINGS_MENU, ENTRY_FROM_PAUSE, at + PRESS_MS));
+        assert!(!take_press(&press, APP_HASH_SETTINGS_MENU, ENTRY_FROM_PAUSE, at), "used once");
+        for (app, entry, late) in [(1, ENTRY_FROM_PAUSE, 0), (APP_HASH_SETTINGS_MENU, 1, 0), (APP_HASH_SETTINGS_MENU, ENTRY_FROM_PAUSE, PRESS_MS + 1)] {
+            press.store(at, Ordering::Release);
+            assert!(!take_press(&press, app, entry, at + late));
+        }
+        dispatch_press(&press, true, || 1);
+        dispatch_press(&press, false, || 1);
+        assert_eq!(press.load(Ordering::Acquire), 0, "another row's press replaces ours");
+    }
 }

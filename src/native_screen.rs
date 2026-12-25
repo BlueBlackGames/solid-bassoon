@@ -81,10 +81,24 @@ pub(crate) fn request(screen: u32) {
     PENDING_MS.store(now_ms().max(1), Ordering::Release);
 }
 
+/// How long a request waits for the Settings screen to be filled.
+const PENDING_FOR_MS: u64 = 15_000;
+
+/// Fork: a request is still waiting for its screen.
+pub(crate) fn waiting() -> bool {
+    PENDING_SCREEN.load(Ordering::Acquire) != SCREEN_NONE
+}
+
 fn take_pending() -> u32 {
     let screen = PENDING_SCREEN.swap(SCREEN_NONE, Ordering::AcqRel);
     let at = PENDING_MS.swap(0, Ordering::AcqRel);
-    if screen != SCREEN_NONE && now_ms().saturating_sub(at) <= 3_000 { screen } else { SCREEN_NONE }
+    let waited = now_ms().saturating_sub(at);
+    if screen == SCREEN_NONE {
+        return SCREEN_NONE;
+    }
+    let ours = waited <= PENDING_FOR_MS;
+    tracing::info!(waited_ms = waited, ours, "pause_menu: the Settings screen is filled after our request");
+    if ours { screen } else { SCREEN_NONE }
 }
 
 /// Our labels for `the text lookup` (called by `pause_entries`'s hook): every `0xBEBE_0xxx` hash
@@ -101,7 +115,7 @@ pub(crate) fn text_for(hash: u32) -> Option<*const c_char> {
 
 fn static_text(hash: u32) -> Option<*const c_char> {
     match hash & !HASH_GEN_BIT {
-        HASH_TITLE_MODS => Some(c"MOD SETTINGS".as_ptr()),
+        HASH_TITLE_MODS => Some(c"VISF Settings".as_ptr()),
         _ => None,
     }
 }
@@ -224,11 +238,18 @@ fn build(kind: u32) -> Screen {
             if has_keybind_sections {
                 let mut sections = Vec::new();
                 let mut main_rows = Vec::new();
-                for c in choices.iter().copied().filter(|c| !is_pad_key(c.key) && !is_kbm_key(c.key)) {
+                // Fork: `<switch>.<something>` is a detail of that switch and goes right below it.
+                let detail_of = |c: &str, s: &str| c.strip_prefix(s).is_some_and(|r| r.starts_with('.'));
+                let is_detail = |k: &str| list.iter().any(|t| detail_of(k, t.key));
+                let main = || choices.iter().copied().filter(|c| !is_pad_key(c.key) && !is_kbm_key(c.key));
+                for c in main().filter(|c| !is_detail(c.key)) {
                     push_choice_row(&mut next, c, &mut main_rows, &mut screen);
                 }
-                for t in list {
+                for &t in &list {
                     push_switch_row(&mut next, t, &mut main_rows, &mut screen);
+                    for c in main().filter(|c| detail_of(c.key, t.key)) {
+                        push_choice_row(&mut next, c, &mut main_rows, &mut screen);
+                    }
                 }
                 if !main_rows.is_empty() {
                     let title_slot = alloc_slot(&mut next, &group.to_uppercase());
@@ -1332,9 +1353,32 @@ pub(crate) unsafe extern "system" fn hook_settings_app_exit(app: *mut c_void, a1
     unsafe { orig(app, a1, a2, a3) }
 }
 
+/// Fork: whether the open Settings screen is ours.
+pub fn showing_mods() -> bool {
+    ACTIVE_SCREEN.load(Ordering::Acquire) == SCREEN_MODS
+}
+
 /// Prepares the items' vtables; the hooks are placed by `pause_entries::install`.
 pub(crate) fn init(base: usize) {
     IMAGE_BASE.store(base, Ordering::Release);
     let _ = VTABLES.set(build_vtables(base));
     let _ = CLOCK.set(std::time::Instant::now());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_detail_goes_right_below_its_switch() {
+        for key in ["t.one", "t.panel", "t.panel_two"] {
+            switches::register(switches::Switch { group: "T", key, label: key, help: "", get: || false, set: |_| {} });
+        }
+        for key in ["t.panel.controls", "t.pick", "t.key_x"] {
+            switches::register_choice(switches::Choice { group: "T", key, label: key, help: "", values: || vec!["a".into()], get: || 0, set: |_| {} });
+        }
+        let s = build(SCREEN_MODS);
+        let keys: Vec<&str> = s.tabs[0].sections[0].rows.iter().map(|&i| match s.rows[i].source { Source::Mod(k) | Source::ModChoice(k) => k }).collect();
+        assert_eq!(keys, ["t.pick", "t.one", "t.panel", "t.panel.controls", "t.panel_two"]);
+    }
 }

@@ -126,6 +126,18 @@ impl PadState {
         }
     }
 
+    /// Fork, tests only: these buttons were down, and are down now.
+    #[cfg(test)]
+    pub fn sim(prev: u32, cur: u32) -> Self {
+        Self { prev_mask: prev, cur_mask: cur, connected: true, ..Self::new() }
+    }
+
+    #[cfg(test)]
+    pub fn sim_sticks(cur: u32, rx: i16, ry: i16, lt: u8, rt: u8) -> Self {
+        let pad = XInputGamepad { thumb_rx: rx, thumb_ry: ry, left_trigger: lt, right_trigger: rt, ..Default::default() };
+        Self { cur: pad, ..Self::sim(cur, cur) }
+    }
+
     #[inline]
     fn compute_mask(gp: &XInputGamepad) -> u32 {
         let mut m = gp.buttons as u32;
@@ -292,6 +304,17 @@ impl PadState {
             y = 0.0;
         }
         (x, y)
+    }
+
+    /// How far the right stick is pushed, before the dead zone.
+    pub fn right_reach(&self) -> f32 {
+        let (x, y) = (self.cur.thumb_rx as f32, self.cur.thumb_ry as f32);
+        if self.connected { (x.hypot(y) / 32767.0).min(1.0) } else { 0.0 }
+    }
+
+    /// Which of the buttons in `mask` are held.
+    pub fn held_of(&self, mask: u32) -> u32 {
+        if self.connected { self.cur_mask & mask } else { 0 }
     }
 
     /// Normalized `(LT, RT)` in `[0, 1]` with trigger deadzone `30/255`.

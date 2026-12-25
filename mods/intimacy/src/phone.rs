@@ -676,6 +676,11 @@ fn is_escort_chat_active() -> bool {
     }
 }
 
+#[cfg(test)]
+pub fn chat_pictures() -> (u64, u64) {
+    unsafe { ((*ROOT_DATA.get()).chat.icon_tex_id, (*ROOT_DATA.get()).msgs[0].sender_tex_id) }
+}
+
 /// Restores Mandy's stock header/avatar/sender fields in `ROOT_DATA` after an escort booking chat closes.
 fn restore_mandy_chat_identity() {
     let mandy_tex = MANDY_AVATAR_TEX_ID.load(Ordering::Acquire);
@@ -870,10 +875,11 @@ pub fn open_pester_match_chat(profile_idx: usize) {
     MANDY_CHAT_OPEN.store(true, Ordering::Release);
     LAST_FOCUSED_OBJ_ID.store(MANDY_RESP_INVITE_UID, Ordering::Release);
 
+    let photo = crate::photos::open_chat(p.portrait_tex_id);
     unsafe {
         let root = &mut *ROOT_DATA.get();
         root.chat.header_label = name_hash;
-        root.chat.icon_tex_id = p.portrait_tex_id;
+        root.chat.icon_tex_id = photo;
         root.chat.group_member_count = 0;
         root.chat.conversation_view_is_typing = 0;
         root.chat.accept_prompt_label = TXT_PROMPT_SEND;
@@ -882,7 +888,7 @@ pub fn open_pester_match_chat(profile_idx: usize) {
         root.chat.enable_inputs = 1;
         for m in root.msgs.iter_mut() {
             m.sender_name = name_hash;
-            m.sender_tex_id = p.portrait_tex_id;
+            m.sender_tex_id = photo;
         }
     }
 
@@ -2434,7 +2440,7 @@ fn sync_chat_header_props(is_typing: bool, accept_visible: bool) {
         let root = &mut *ROOT_DATA.get();
         if let Some(partner) = active_partner_info(escort_idx) {
             root.chat.header_label = partner.name_label_hash;
-            root.chat.icon_tex_id = partner.portrait_tex_id;
+            root.chat.icon_tex_id = crate::photos::chat_picture(partner.portrait_tex_id);
         } else {
             root.chat.header_label = HASH_LABEL_MANDY;
             let mandy_tex = MANDY_AVATAR_TEX_ID.load(Ordering::Acquire);
@@ -2778,10 +2784,13 @@ pub unsafe extern "win64" fn hook_ui_item_creator_full_refresh(
     {
         if let Some(container) = unsafe { query_target_container(b, target_ui_obj) } {
             IN_REFRESH_HOOK.with(|c| c.set(true));
+            let tiles = || unsafe { rd::<u32>(container + 0x16C) }.unwrap_or(0);
+            let before = tiles();
             unsafe {
                 crate::fappages::inject_homescreen_tile(b, creator, container);
                 crate::pester::inject_homescreen_tile(b, creator, container);
             }
+            crate::vise_phone::log_refresh(before, tiles());
             IN_REFRESH_HOOK.with(|c| c.set(false));
         }
         return ret;

@@ -221,6 +221,7 @@ pub extern "system" fn hook_conv_dir_update(this: usize) {
 /// `offset` from the `i64` return value at `*(*(usize*)(ctx + 8))` when `ctx->m_ArgCount >= 0`.
 #[inline]
 unsafe fn adjust_script_timer_native(ctx: usize, orig_addr: usize, offset: u64) {
+    crate::vise_phone::script_tick();
     if orig_addr == 0 {
         return;
     }
@@ -794,13 +795,23 @@ pub static ORIG_CONTROL_UPDATE: AtomicUsize = AtomicUsize::new(0);
 pub extern "win64" fn hook_control_update() {
     if crate::is_scene_active() {
         unsafe { crate::rva::lock_gameplay_controls_for_frame(crate::rva::ControlLockMode::FullScene) };
-    } else if crate::bootycall::crib_prompts_visible() {
-        let kb = crate::keybinds::current();
-        let (pad_mask, kb_mods) = if crate::is_kbm_input_active() {
-            (0, kb.crib_used_kb_modifiers())
+    } else {
+        let (pad_mask, mut kb_mods) = if !crate::bootycall::crib_prompts_visible() {
+            (0, crate::keybinds::KbModSet::EMPTY)
+        } else if crate::is_kbm_input_active() {
+            (0, crate::keybinds::current().crib_used_kb_modifiers())
         } else {
-            (kb.crib_used_pad_modifiers(), crate::keybinds::KbModSet::EMPTY)
+            (crate::keybinds::current().crib_used_pad_modifiers(), crate::keybinds::KbModSet::EMPTY)
         };
+        // Fork: the key of the second focus row.
+        if let Some(key) = crate::focus::held_back_key() {
+            kb_mods.push(key);
+        }
+        // Fork 12: the buttons of the focus rows, on a controller.
+        let row_buttons = crate::focus::held_back_pad();
+        if row_buttons != 0 {
+            unsafe { crate::rva::hold_back_pad_buttons(row_buttons, crate::now_ms()) };
+        }
         if pad_mask != 0 || !kb_mods.is_empty() {
             unsafe {
                 crate::rva::lock_gameplay_controls_for_frame(
@@ -991,11 +1002,13 @@ pub fn poll_pending_modal() {
     if let Some(player) = local_player_ped() {
         if let Some(ppos) = entity_world_pos(player) {
             if is_in_mandy_house(ppos) {
-                if let Some((mandy, _)) = find_mandy_near(player, ppos, 14.0) {
+                let found = find_mandy_near(player, ppos, 14.0)
+                    .and_then(|(mandy, _)| crate::adult::pin(mandy, "mission dialog").map(|p| (mandy, p)));
+                if let Some((mandy, person)) = found {
                     LAST_AUTO_MODAL_MS.store(now, Ordering::Release);
                     crate::undress::request_freeze_for_modal(player, mandy);
                     set_mission_paused(true);
-                    crate::native_ui::open_kitchen_choice_modal(true);
+                    crate::native_ui::open_kitchen_choice_modal(person, true);
                     tracing::info!("intimacy: COM_KBOS_NEIGHB cigar-box open beat reached -> paused all mission scripts, froze actors & opened native in-game choice modal");
                 }
             }
@@ -1152,11 +1165,13 @@ pub extern "system" fn hook_speech_line_play(line: usize, params: usize) -> u8 {
                     if let Some(player) = local_player_ped() {
                         if let Some(ppos) = entity_world_pos(player) {
                             if is_in_mandy_house(ppos) {
-                                if let Some((mandy, _)) = find_mandy_near(player, ppos, 14.0) {
+                                let found = find_mandy_near(player, ppos, 14.0)
+                                    .and_then(|(mandy, _)| crate::adult::pin(mandy, "mission dialog").map(|p| (mandy, p)));
+                                if let Some((mandy, person)) = found {
                                     LAST_AUTO_MODAL_MS.store(now, Ordering::Release);
                                     crate::undress::request_freeze_for_modal(player, mandy);
                                     set_mission_paused(true);
-                                    crate::native_ui::open_kitchen_choice_modal(true);
+                                    crate::native_ui::open_kitchen_choice_modal(person, true);
                                     tracing::info!(
                                         "intimacy: COM_KBOS_NEIGHB kitchen/box cue ({s0} / {s1}) -> paused all mission scripts, froze actors & opened native in-game choice modal"
                                     );

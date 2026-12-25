@@ -64,7 +64,7 @@ pub const CLUB_DOIGT_DOR_POS: Vec3 = Vec3::new(1969.84, 1121.94, 7.20);
 
 /// Custom 128×128 Pester Tinder-style coral/pink flame icon packed into unused `APP_ICON_CRYPTO`
 /// slot (`0x59F8_0CD8_5776_D231`) in `ttdb_ui.ttpf`.
-const TEX_APP_ICON_DATING: u64 = 0x59F8_0CD8_5776_D231;
+pub(crate) const TEX_APP_ICON_DATING: u64 = 0x59F8_0CD8_5776_D231;
 /// Jason's contact avatar (`CONTACT_JASON`, 128×128) for Match screen rear avatar.
 const TEX_CONTACT_JASON: u64 = 0x5D6B_EE33_AE68_1F21;
 /// Lucia's contact avatar (`CONTACT_LUCIA`, 128×128, chunk 2559 in stock `ttdb_ui.ttpf`) for Match screen rear avatar.
@@ -79,7 +79,6 @@ const PHOTO_CHLOE: u64 = 0x7B4B_5D72_D4B7_AABB;
 const PHOTO_BRIANNA: u64 = 0x6C67_3BEB_519B_2C94;
 const PHOTO_CAMILA: u64 = 0x5529_89EC_0CD7_B4E1;
 const PHOTO_BAILEY: u64 = 0x8EDB_D76D_D2D8_E9B1;
-const PHOTO_KAT: u64 = 0x7C89_B210_A118_526F;
 const PHOTO_ANDY: u64 = 0x344C_26D6_0C4D_D8C4;
 const PHOTO_PRIYA: u64 = 0x6154_01C9_5FF4_1D95;
 const PHOTO_MEI: u64 = 0xB069_D4A0_4439_FDCC;
@@ -329,24 +328,34 @@ pub const PESTER_PROFILES: [PesterProfile; PROFILE_COUNT] = [
         chat_reply_crib_cstr: c"Awesome, heading straight over to your crib now ;)",
         chat_reply_spot_cstr: c"Come grab me outside Venus Fitness — I'm stretching out front!",
     },
-    // [7] Kat — Caucasian, Zenith Gym (`cs_kat`, retro white glasses + hot-pink leggings)
+    // [7] Fork: left empty on purpose. The game marks this model as a child's, so `adult.rs` refuses it and
+    // the deck passes the row over. Only the refused key and a texture slot of the game stay, to keep the
+    // other rows in their places.
     PesterProfile {
-        display_name: "Kat",
-        display_name_cstr: c"Kat",
-        card_name_cstr: c"Kat, 25",
-        occupation_cstr: c"Spin Instructor  |  Zenith Gym",
-        bio_cstr: c"High cadence, loud playlists, and zero patience for boring guys. Swipe right if you like a girl with attitude.",
-        matched_cstr: c"You and Kat matched on Pester! Press X / A / Enter to message her on WhatUp!",
+        display_name: "",
+        display_name_cstr: c"",
+        card_name_cstr: c"",
+        occupation_cstr: c"",
+        bio_cstr: c"",
+        matched_cstr: c"",
         model_key: 0xC109_B0FC_FA93_4AE2,
-        outfit_id: Some(0x93AA_80BD),
-        portrait_tex_id: PHOTO_KAT,
-        pickup_pos: GYM_ZENITH_POS,
-        pickup_area_name: "Zenith Gym in Downtown Vice City",
-        nude_profile: FemaleNudeProfile::stripper(NIP_VICKI, AREO_TAN, 0, ITEM_GENITALS_VICKI_TAN),
-        chat_opening_cstr: c"Hey trouble ;) Kat from Pester! Done teaching spin at Zenith — you free?",
-        chat_resp_cstr: c"Meet up with Kat!",
-        chat_reply_crib_cstr: c"Hell yeah, pulling up to your place right now ;)",
-        chat_reply_spot_cstr: c"Scoop me outside Zenith Gym Downtown — don't keep me waiting!",
+        outfit_id: Some(0),
+        portrait_tex_id: 0x7C89_B210_A118_526F, // the game's own card back
+        pickup_pos: Vec3::ZERO,
+        pickup_area_name: "",
+        nude_profile: FemaleNudeProfile {
+            nipples: 0,
+            areolas: 0,
+            stage_skin: 0,
+            genitals: 0,
+            genitals_variant: 0,
+            pubic_hair: 0,
+            is_mandy: false,
+        },
+        chat_opening_cstr: c"",
+        chat_resp_cstr: c"",
+        chat_reply_crib_cstr: c"",
+        chat_reply_spot_cstr: c"",
     },
     // [8] Andy — Asian, Dynamix Fitness (`cs_andy`, tattooed bob + white halter + sage leggings)
     PesterProfile {
@@ -1492,7 +1501,7 @@ pub const PESTER_APP_ID: u32 = 0xD6DF_6B4A;
 const STRANGERS_APP_ID: u32 = 0xC36F_58B5;
 const HASH_FIELD_STRANGERS_TILE: u32 = 0xF69B_A673; // CS_JOAAT("_strangersTile")
 /// The mod supplies the Strangers artwork for this unused app icon in memory.
-const TEX_APP_ICON_STRANGERS: u64 = 0x7F76_BAFA_77B6_7264;
+pub(crate) const TEX_APP_ICON_STRANGERS: u64 = 0x7F76_BAFA_77B6_7264;
 const TXT_STRANGERS_APP_NAME: u32 = 0xBEBE_5402;
 const STRANGER_LABEL_ROW: u32 = 128;
 
@@ -2305,8 +2314,11 @@ pub unsafe fn inject_homescreen_tile(b: usize, creator: usize, container: usize)
     if !should_expose_pester() || !ensure_registered_ui_thread() {
         return;
     }
-    unsafe { inject_tile(b, creator, container, HASH_FIELD_PESTER_TILE) };
-    if !is_lucia_mode() && crate::strangers::enabled() {
+    use crate::vise_phone::{App, Place, place};
+    if place(App::Pester) == Place::Native {
+        unsafe { inject_tile(b, creator, container, HASH_FIELD_PESTER_TILE) };
+    }
+    if strangers_shown() && place(App::Strangers) == Place::Native {
         unsafe { inject_tile(b, creator, container, HASH_FIELD_STRANGERS_TILE) };
     }
 }
@@ -2407,6 +2419,7 @@ fn load_profile_into_card(idx: usize) {
         }
     }
     ACTIVE_PROFILE_IDX.store(idx as i32, Ordering::Release);
+    let photo = crate::photos::show(p.portrait_tex_id, list[next_card(idx, &list)].portrait_tex_id);
     unsafe {
         let root = &mut *ROOT_DATA.get();
         root.dating.back_prompt_text_label = TXT_PESTER_BACK;
@@ -2415,12 +2428,34 @@ fn load_profile_into_card(idx: usize) {
         root.dating.occupation_text = TXT_PESTER_OCC_BASE + row;
         root.dating.bio_text = TXT_PESTER_BIO_BASE + row;
         root.dating.matched_text = TXT_PESTER_MATCHED_BASE + row;
-        root.dating.profile_tiled_tex_id = p.portrait_tex_id;
-        root.dating.front_profile_tiled_tex_id = p.portrait_tex_id;
+        root.dating.profile_tiled_tex_id = photo;
+        root.dating.front_profile_tiled_tex_id = photo;
         root.dating.rear_profile_tiled_tex_id = rear_tex;
     }
     REMOVE_ARMED_MS.store(0, Ordering::Release);
     PENDING_CARD_NOTIFY.store(true, Ordering::Release);
+}
+
+/// Fork: the photo of the card on screen arrived after the card.
+fn refresh_card_photo() {
+    if !is_open() {
+        return;
+    }
+    let list = active_profiles();
+    let idx = ACTIVE_PROFILE_IDX.load(Ordering::Acquire).clamp(0, (list.len() - 1) as i32) as usize;
+    let photo = crate::photos::picture(list[idx].portrait_tex_id);
+    unsafe {
+        let dating = &mut (*ROOT_DATA.get()).dating;
+        if dating.profile_tiled_tex_id == photo {
+            return;
+        }
+        dating.profile_tiled_tex_id = photo;
+        dating.front_profile_tiled_tex_id = photo;
+    }
+    PENDING_CARD_NOTIFY.store(true, Ordering::Release);
+    if VIEW_STATE.load(Ordering::Acquire) == PesterView::Matched as u8 {
+        PENDING_MATCH_NOTIFY.store(true, Ordering::Release);
+    }
 }
 
 #[inline]
@@ -2452,9 +2487,15 @@ pub fn is_own_app(app_id: u32) -> bool {
 }
 
 /// Pester goes down its list; Strangers goes from the newest person back to the oldest.
-fn next_card(cur: usize, len: usize) -> usize {
+/// Fork: cards whose model the game marks as a child are passed over.
+fn next_card(cur: usize, list: &[PesterProfile]) -> usize {
+    let len = list.len();
     let step = if STRANGERS_MODE.load(Ordering::Acquire) { len - 1 } else { 1 };
-    (cur + step) % len
+    (1..=len).map(|n| (cur + step * n) % len).find(|&i| card_allowed(&list[i])).unwrap_or(cur)
+}
+
+fn card_allowed(p: &PesterProfile) -> bool {
+    p.model_key == 0 || crate::adult::model_key_ok(p.model_key, "dating card")
 }
 
 /// Pure classifier for `app_dating_main` (`PesterView::Swiping`) events (unit-tested offline).
@@ -2469,6 +2510,48 @@ fn classify_swipe_event(event_hash: u32, hash_param: u32) -> SwipeAction {
         return SwipeAction::Dislike;
     }
     SwipeAction::Ignore
+}
+
+#[inline]
+pub fn strangers_shown() -> bool {
+    !is_lucia_mode() && crate::strangers::enabled()
+}
+
+fn open_deck(strangers: bool) -> bool {
+    TILE_FOCUSED.store(false, Ordering::Release);
+    crate::fappages::set_custom_home_banner(None);
+    let strangers = !is_lucia_mode() && strangers;
+    let switched = STRANGERS_MODE.swap(strangers, Ordering::AcqRel) != strangers;
+    let list = active_profiles();
+    let cur = if strangers {
+        list.len() - 1 // newest first
+    } else if switched {
+        0
+    } else {
+        ACTIVE_PROFILE_IDX.load(Ordering::Acquire).clamp(0, (list.len() - 1) as i32) as usize
+    };
+    let cur = if card_allowed(&list[cur]) { cur } else { next_card(cur, &list) };
+    load_profile_into_card(cur);
+    VIEW_STATE.store(PesterView::Swiping as u8, Ordering::Release);
+    let ok = request_cellphone_transition(TRANS_TO_APP_DATING);
+    tracing::info!(
+        "intimacy/pester: launched Pester dating app on profile #{cur} '{}' via to_app_dating (ok={ok})",
+        list[cur].display_name
+    );
+    ok
+}
+
+/// Fork: the player opened Pester or Strangers from VISE's home screen page.
+pub fn open_from_vise(strangers: bool) {
+    if !should_expose_pester() || is_open() || crate::fappages::is_open() || !REGISTERED.load(Ordering::Acquire) {
+        tracing::warn!("intimacy/pester: VISE tile pressed, but Pester cannot open now");
+        return;
+    }
+    // The press that opened the app must not also like the first card.
+    SWIPE_RETURNED_AT_MS.store(crate::now_ms(), Ordering::Release);
+    if !open_deck(strangers) {
+        close_pester_state();
+    }
 }
 
 /// Handles `CELLPHONE` channel `UIScriptEvent`s for Pester home tile, swipe deck, and match screen.
@@ -2510,30 +2593,11 @@ pub fn handle_cellphone_event(event_hash: u32, hash_param: u32) -> bool {
         let is_direct_click = event_hash == EV_TYPE_ITEM_SELECTED && is_own_app(hash_param);
         if (is_launch && TILE_FOCUSED.load(Ordering::Acquire)) || is_direct_click {
             if ensure_registered_ui_thread() {
-                TILE_FOCUSED.store(false, Ordering::Release);
-                crate::fappages::set_custom_home_banner(None);
-                let strangers = !is_lucia_mode()
-                    && if is_direct_click {
-                        hash_param == STRANGERS_APP_ID
-                    } else {
-                        STRANGERS_TILE_FOCUSED.load(Ordering::Acquire)
-                    };
-                let switched = STRANGERS_MODE.swap(strangers, Ordering::AcqRel) != strangers;
-                let list = active_profiles();
-                let cur = if strangers {
-                    list.len() - 1 // newest first
-                } else if switched {
-                    0
+                open_deck(if is_direct_click {
+                    hash_param == STRANGERS_APP_ID
                 } else {
-                    ACTIVE_PROFILE_IDX.load(Ordering::Acquire).clamp(0, (list.len() - 1) as i32) as usize
-                };
-                load_profile_into_card(cur);
-                VIEW_STATE.store(PesterView::Swiping as u8, Ordering::Release);
-                let ok = request_cellphone_transition(TRANS_TO_APP_DATING);
-                tracing::info!(
-                    "intimacy/pester: launched Pester dating app on profile #{cur} '{}' via to_app_dating (ok={ok})",
-                    list[cur].display_name
-                );
+                    STRANGERS_TILE_FOCUSED.load(Ordering::Acquire)
+                });
                 return true;
             }
         }
@@ -2546,7 +2610,7 @@ pub fn handle_cellphone_event(event_hash: u32, hash_param: u32) -> bool {
         let cur = ACTIVE_PROFILE_IDX.load(Ordering::Acquire).clamp(0, (list.len() - 1) as i32) as usize;
         match classify_swipe_event(event_hash, hash_param) {
             SwipeAction::Dislike => {
-                let next = next_card(cur, list.len());
+                let next = next_card(cur, &list);
                 load_profile_into_card(next);
                 tracing::info!(
                     "intimacy/pester: DISLIKE '{}' -> showing profile #{next} '{}'",
@@ -2560,7 +2624,7 @@ pub fn handle_cellphone_event(event_hash: u32, hash_param: u32) -> bool {
                 if now.saturating_sub(SWIPE_RETURNED_AT_MS.load(Ordering::Acquire)) < 250 {
                     return true;
                 }
-                if list[cur].model_key == 0 {
+                if list[cur].model_key == 0 || !card_allowed(&list[cur]) {
                     return true; // "nobody yet" card
                 }
                 load_profile_into_card(cur);
@@ -2599,7 +2663,7 @@ pub fn handle_cellphone_event(event_hash: u32, hash_param: u32) -> bool {
             SWIPE_RETURNED_AT_MS.store(crate::now_ms(), Ordering::Release);
             let list = active_profiles();
             let cur = ACTIVE_PROFILE_IDX.load(Ordering::Acquire).clamp(0, (list.len() - 1) as i32) as usize;
-            let next = next_card(cur, list.len());
+            let next = next_card(cur, &list);
             load_profile_into_card(next);
             VIEW_STATE.store(PesterView::Swiping as u8, Ordering::Release);
             // Verified in `d24831fcada6f813.zmt`: `app_dating_match`'s LinkMap maps `to_dating_app_match` -> `^` (`app_dating_main`).
@@ -2674,6 +2738,9 @@ pub fn tick() {
         }
     }
 
+    if crate::photos::enabled() {
+        refresh_card_photo();
+    }
     if PENDING_CARD_NOTIFY.swap(false, Ordering::AcqRel) && is_open() {
         notify_datamodel_property(&[HASH_ROOT_PESTER, HASH_FIELD_DATING, HASH_PROFILE_TILED_TEX_ID]);
         notify_datamodel_property(&[HASH_ROOT_PESTER, HASH_FIELD_DATING, HASH_PROFILE_NAME_TEXT]);
@@ -2800,5 +2867,51 @@ mod tests {
             let prof = PESTER_MALE_NUDE_PROFILES[i];
             assert!(!prof.is_jason && prof.genitals != 0, "male profile {i} missing male genital profile");
         }
+    }
+
+    /// Fork: card, match and chat with the photos on, then with them off.
+    #[test]
+    fn photo_on_card_match_and_chat() {
+        crate::photos::sim("pester::tests::photo_on_card_match_and_chat", || {
+            use crate::photos;
+            unsafe extern "C" fn take(_: *mut std::ffi::c_void, name: *const i8, _: u32, _: u32, _: *const u8, _: usize, key: *mut u64) -> i32 {
+                unsafe { *key = 0xABCD_0000 + *name.add(std::ffi::CStr::from_ptr(name).count_bytes() - 1) as u64 };
+                0
+            }
+            let card = || unsafe {
+                let d = &(*ROOT_DATA.get()).dating;
+                assert_eq!(d.profile_tiled_tex_id, d.front_profile_tiled_tex_id);
+                d.profile_tiled_tex_id
+            };
+            let stock = PESTER_PROFILES[4].portrait_tex_id;
+            photos::use_test_folder(&[]);
+            crate::vise_phone::set_picture_api(Some(take));
+            load_profile_into_card(4);
+            assert_eq!(card(), stock, "off");
+            photos::set_enabled(true);
+            load_profile_into_card(4);
+            VIEW_STATE.store(PesterView::Swiping as u8, Ordering::Release);
+            assert_eq!(card(), stock, "the game's picture until ours is there");
+            PENDING_CARD_NOTIFY.store(false, Ordering::Release);
+            assert!(photos::wait_for(|| photos::picture(stock) != stock));
+            refresh_card_photo();
+            let photo = card();
+            assert_eq!(photo >> 16, 0xABCD);
+            assert!(PENDING_CARD_NOTIFY.swap(false, Ordering::AcqRel), "the phone is told");
+            refresh_card_photo();
+            assert!(!PENDING_CARD_NOTIFY.load(Ordering::Acquire), "once");
+            // A like loads the same card again.
+            load_profile_into_card(4);
+            VIEW_STATE.store(PesterView::Matched as u8, Ordering::Release);
+            assert_eq!(card(), photo);
+            on_match_message_triggered();
+            assert_eq!(crate::phone::chat_pictures(), (photo, photo));
+            for i in 5..20 {
+                load_profile_into_card(i);
+                let tex = PESTER_PROFILES[i].portrait_tex_id;
+                assert!(photos::wait_for(|| photos::picture(tex) != tex));
+                assert_ne!(photos::picture(tex), photo, "card {i} took the chat's picture");
+            }
+        });
     }
 }

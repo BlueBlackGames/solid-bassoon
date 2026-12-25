@@ -16,15 +16,19 @@
 //! - `Numpad 1` / `Numpad 3`: Adjust Jason's erection angle down / up (`-35..+45 deg`)
 //! - `F10` or `Backspace`: End scene cleanly, restore outfits & camera, hand mission back cleanly
 
+mod adult;
+mod after_scene;
 mod audio;
 mod bootycall;
 mod camera;
+mod car_rows;
 mod dualsense;
 mod escort;
 mod face;
 mod fappages;
 mod female_skin_table;
 mod flirt;
+mod focus;
 mod furniture;
 mod furniture_catalog;
 mod gamepad;
@@ -37,15 +41,23 @@ mod native_ui;
 mod pack;
 mod pester;
 mod phone;
+mod photos;
 mod prompt;
 mod rva;
+mod scene_panel;
+mod scene_prompts;
+#[cfg(test)]
+mod sim;
 mod skeleton;
+mod stick_look;
 mod strangers;
 mod strangers_frame;
 mod strangers_photo;
 mod strangers_textures;
+mod street_follow;
 mod strip_club;
 mod undress;
+mod vise_phone;
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -172,6 +184,14 @@ static LAST_KB_KEY_MS: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_INPUT_KBM: AtomicBool = AtomicBool::new(true);
 /// Keyboard Numpad nudge target: `0` = Actor 0 (Jason), `1` = Actor 1 (Mandy), `2` = Whole Scene (Both).
 static NUDGE_MODE: AtomicU8 = AtomicU8::new(2);
+/// Fork: the keys that bring up the placement part of the scene panel.
+const PLACE_ACTIONS: [keybinds::Action; 12] = {
+    use keybinds::Action::*;
+    [
+        NudgeTarget, NudgeLeft, NudgeRight, NudgeForward, NudgeBack, NudgeDown, NudgeUp, NudgeRotLeft, NudgeRotRight,
+        NudgeReset, ErectDown, ErectUp,
+    ]
+};
 
 fn scene_toast(title: &str, body: &str, duration_secs: f32) {
     if SCENE_TOASTS.load(Ordering::Relaxed) {
@@ -706,6 +726,10 @@ fn start_scene(
     lock_veh: Option<usize>,
     car_constraint: Option<furniture::CarSceneConstraint>,
 ) -> bool {
+    // Fork: the last word on who takes part, whatever the way in.
+    if !adult::ok(actor0, "scene start") || !adult::ok(actor1, "scene start") {
+        return false;
+    }
     let preferred_pack = SELECTED_PACK.load(Ordering::Relaxed);
     let manual_pack = PACK_MANUALLY_SELECTED.load(Ordering::Relaxed);
     let (
@@ -836,6 +860,13 @@ fn start_scene(
             (jason_pre_pos.add(right.scale(0.95)), jason_pre_yaw)
         };
         (Some((jason_pre_pos, jason_pre_yaw)), Some(sep_a1))
+    };
+    // Fork: from the seats of a car they go back to them, and not beside it.
+    let (player, other) = if player_is_actor1 { (actor1, actor0) } else { (actor0, actor1) };
+    let (restore_a0, restore_a1) = if after_scene::on_started(player, other, anchor_filter, car_exit, lock_veh) {
+        (None, None)
+    } else {
+        (restore_a0, restore_a1)
     };
     undress::request_lock_actors(
         actor0,
@@ -1034,6 +1065,10 @@ fn switch_stage(delta: isize, whole_pack: bool) {
             s.car_constraint,
         )
     };
+    if !adult::ok(actor0, "scene stage") || !adult::ok(actor1, "scene stage") {
+        stop_scene("adults only");
+        return;
+    }
 
     let (
         new_pack_idx,
@@ -1171,6 +1206,7 @@ fn switch_stage(delta: isize, whole_pack: bool) {
 
 fn stop_scene(reason: &str) {
     SCENE_ACTIVE.store(false, Ordering::Release);
+    stick_look::scene_over();
     PENDING_USER_EXIT_AT_MS.store(0, Ordering::Release);
     if let Ok(mut imp) = PELVIS_IMPACT.lock() {
         imp.reset();
@@ -1205,6 +1241,7 @@ fn stop_scene(reason: &str) {
     // `CEventShockingSeenNaked` flee triggers on companion peds right after scene exit.
     undress::request_restore_all();
     undress::request_unlock_all();
+    after_scene::on_stopped();
     undress::request_restore_hidden_props();
     let now = now_ms();
     POST_EXIT_PEDS[0].store(a0, Ordering::Release);
@@ -1308,6 +1345,19 @@ pub(crate) fn start_escort_scene(
     ok
 }
 
+/// Fork: keeps VISF's apps on VISE's phone pages and opens the one the player picked there.
+fn tick_vise_phone() {
+    use vise_phone::App;
+    let dating = pester::should_expose_pester();
+    let want = [fappages::should_expose_fappages(), dating, dating && pester::strangers_shown()];
+    match vise_phone::tick(want, rva::is_cellphone_active()) {
+        Some(App::Fappages) => fappages::open_from_vise(),
+        Some(App::Pester) => pester::open_from_vise(false),
+        Some(App::Strangers) => pester::open_from_vise(true),
+        None => {}
+    }
+}
+
 /// Runs once per frame from the `PropagateFrame` camera tick.
 fn tick_frame() {
     let now = now_ms();
@@ -1320,12 +1370,14 @@ fn tick_frame() {
         escort::request_abort("mod disabled");
         flirt::request_abort("mod disabled");
         strip_club::request_abort("mod disabled");
+        tick_vise_phone();
         return;
     }
 
     phone::tick();
     fappages::tick();
     pester::tick();
+    tick_vise_phone();
 
     // Validate live actors while scene is running.
     let (active, speed, actor0, actor1) = {
@@ -1409,6 +1461,16 @@ fn tick_frame() {
     } else if pad_any {
         ACTIVE_INPUT_KBM.store(false, Ordering::Relaxed);
     }
+
+    let player_is_actor1 = active && SESSION.lock().is_ok_and(|s| s.player_is_actor1);
+    scene_panel::frame(
+        now,
+        game_paused,
+        &binds,
+        foreground
+            && keys.action_pressed_ex(&binds, keybinds::Action::FoldPanel, binds.scene_used_kb_modifiers().as_slice()),
+        scene_panel::Target::of(NUDGE_MODE.load(Ordering::Relaxed), player_is_actor1),
+    );
 
     let kb_move_held = foreground && active && !game_paused && keys.action_held(&binds, keybinds::Action::MoveMod);
     let pole_cam_orbit = foreground
@@ -1555,6 +1617,22 @@ fn tick_frame() {
     strip_club::tick_frame(true, game_paused, active);
     escort::tick_frame(true, game_paused, active, kb_twerk_toggle || pad_twerk_toggle);
     flirt::tick_frame(true, game_paused, active);
+    let on_foot_keys = !active && !game_paused;
+    let focus_key = |a: keybinds::Action| binds.get(a).0.key;
+    let focus_keys = if is_kbm_input_active() {
+        focus::Keys {
+            use_pressed: on_foot_keys && keys.pressed(focus_key(keybinds::Action::FocusUse)),
+            use_held: on_foot_keys && keys.held(focus_key(keybinds::Action::FocusUse)),
+            second_held: on_foot_keys && keys.held(focus_key(keybinds::Action::FocusSecond)),
+            home_held: on_foot_keys && keys.held(focus_key(keybinds::Action::FocusHome)),
+        }
+    } else {
+        focus::Keys::of_pad(&pad, on_foot_keys)
+    };
+    focus::note_aim(on_foot_keys && pad.held(gamepad::BTN_LT));
+    focus::tick_frame(focus_keys);
+    car_rows::tick_frame([(b'X' as i32, gamepad::BTN_X), (VK_SPACE as i32, gamepad::BTN_A), (b'R' as i32, gamepad::BTN_B)]
+        .map(|(key, button)| keys.held(key) || pad.held(button)));
 
     if !active {
         let post_diag = POST_EXIT_DIAG_AT_MS.load(Ordering::Acquire);
@@ -1597,18 +1675,11 @@ fn tick_frame() {
                         furniture::clear_pending_scene();
                         None
                     };
+                    // Fork: only the person the dialog was opened for; nobody else is looked for.
+                    let partner = native_ui::take_partner();
                     if let Some(player) = local_player_ped() {
                         if let Some(ppos) = entity_world_pos(player) {
-                            let bootycall_partner = if !from_mission {
-                                bootycall::active_scene_partner_ped()
-                                    .and_then(|ped| entity_world_pos(ped).map(|pos| (ped, pos)))
-                            } else {
-                                None
-                            };
-                            let partner = bootycall_partner
-                                .or_else(|| find_mandy_near(player, ppos, 16.0))
-                                .or_else(|| find_nearest_ped(player, ppos, 10.0));
-                            if let Some((ped, _mpos)) = partner {
+                            if let Some(ped) = partner {
                                 let (anchor, yaw, anchor_filter, exit_spots, lock_veh, car_constraint) = if let Some(ft) = pending_furniture {
                                     let veh = (ft.kind.is_car() && ft.entity != 0).then_some(ft.entity);
                                     tracing::info!(
@@ -1753,18 +1824,10 @@ fn tick_frame() {
                     if let Some((ped, _)) = partner {
                         let is_lucia = rva::is_lucia_ped(player);
                         let in_house = !is_lucia && mandy_sink::is_in_mandy_house(ppos);
-                        if in_house {
-                            undress::request_freeze_for_modal(player, ped);
-                            mandy_sink::set_mission_paused(true);
-                            native_ui::open_kitchen_choice_modal(true);
-                        } else if is_lucia {
-                            let name = if rva::is_jason_ped(ped) { "Jason" } else { bootycall::active_companion_name() };
-                            native_ui::open_companion_crib_choice_modal(name, false, true);
-                        } else if rva::is_lucia_ped(ped) {
-                            native_ui::open_companion_crib_choice_modal("Lucia", false, false);
-                        } else {
-                            native_ui::open_kitchen_choice_modal(false);
-                        }
+                        // As before, the kitchen dialog is about Mandy when she is there.
+                        let ped = if in_house { find_mandy_near(player, ppos, 16.0).map_or(ped, |m| m.0) } else { ped };
+                        let Some(person) = adult::pin(ped, "partner dialog") else { return };
+                        open_partner_box(player, person, in_house);
                     } else {
                         undress::request_toast("INTIMACY", "No partner NPC nearby", 3.0);
                     }
@@ -1968,16 +2031,11 @@ fn tick_frame() {
         if keys.action_held(&binds, keybinds::Action::CamZoomIn) { ddist -= 1.5 * dt; }
         if keys.action_held(&binds, keybinds::Action::CamZoomOut) { ddist += 1.5 * dt; }
     }
-    if pad.connected()
-        && !binds.any_action_mod_held(&pad)
-        && cam_mode != camera::CamMode::Game
-    {
-        let (rx, ry) = pad.right_stick();
-        let (lt, rt) = pad.triggers();
-        dyaw += rx * 2.0 * dt;
-        dpitch += ry * 1.4 * dt;
-        ddist += (lt - rt) * 1.6 * dt;
-    }
+    // Fork 13: in Game Camera too, where the game does the turning.
+    let (stick_yaw, stick_pitch, stick_zoom) = stick_look::step(&pad, &binds, is_kbm_input_active(), dt);
+    dyaw += stick_yaw;
+    dpitch += stick_pitch;
+    ddist += stick_zoom;
     if camera::enabled() {
         camera::adjust_view(cam_mode, dyaw, dpitch, ddist, mouse_yaw, mouse_pitch);
     }
@@ -2031,9 +2089,11 @@ fn tick_frame() {
         && mv_mod != 0
         && pad.bind_pressed_ex(mv_mod, gamepad::BTN_RTHUMB, scene_mods & !mv_mod)
     {
+        scene_panel::place_used(now);
         cycle_nudge_target();
     }
     if pad_act_ex(keybinds::PadAction::ResetPos, scene_mods) {
+        scene_panel::place_used(now);
         let cur_mode = NUDGE_MODE.load(Ordering::Relaxed);
         if cur_mode == 2 {
             if apply_scene_nudge(Vec3::ZERO, 0.0, true, true) {
@@ -2057,6 +2117,7 @@ fn tick_frame() {
         let dz_in = if ry.abs() > 0.0 { ry } else { dpad_z };
         let yaw_in = if rx.abs() > 0.0 { -rx } else { dpad_yaw };
         if lx != 0.0 || ly != 0.0 || dz_in != 0.0 || yaw_in != 0.0 {
+            scene_panel::place_used(now);
             let (cam_right, cam_fwd) = camera::horizontal_basis();
             let cur_mode = NUDGE_MODE.load(Ordering::Relaxed);
             if cur_mode == 2 {
@@ -2093,16 +2154,21 @@ fn tick_frame() {
     if check_kb_scene(keybinds::Action::ErectDown, &mut wheel_consumed)
         || pad_act_ex(keybinds::PadAction::ErectDown, scene_mods)
     {
+        scene_panel::place_used(now);
         let deg = skeleton::adjust_penis_bend(-5.0);
         tracing::info!("intimacy: penis bend -> {deg:+.0} deg");
     } else if check_kb_scene(keybinds::Action::ErectUp, &mut wheel_consumed)
         || pad_act_ex(keybinds::PadAction::ErectUp, scene_mods)
     {
+        scene_panel::place_used(now);
         let deg = skeleton::adjust_penis_bend(5.0);
         tracing::info!("intimacy: penis bend -> {deg:+.0} deg");
     }
 
     // Live scene & actor alignment nudge (default Numpad, or Arrow/TKL preset, or custom intimacy-keys.ini)
+    if PLACE_ACTIONS.iter().any(|&a| kb_act_ex(a, &scene_kb_mods)) {
+        scene_panel::place_used(now);
+    }
     if check_kb_scene(keybinds::Action::NudgeTarget, &mut wheel_consumed) {
         cycle_nudge_target();
     }
@@ -2229,7 +2295,7 @@ fn env_on(name: &str) -> Option<bool> {
 }
 
 fn register_switches() {
-    use bbc_mods::switches::{Choice, Switch, register, register_choice};
+    use bbc_mods::switches::{Choice, Switch, register, register_choice, register_saved_choice};
 
     register(Switch {
         group: "Intimacy",
@@ -2393,6 +2459,98 @@ fn register_switches() {
     });
     register(Switch {
         group: "Intimacy",
+        key: "intimacy.flirt_hold",
+        label: "Flirt: She Stands Still",
+        help: "The woman Jason talks to stays where she is, facing him, until the talk is over. Off by default.",
+        get: flirt::hold_enabled,
+        set: flirt::set_hold_enabled,
+    });
+    register(Switch {
+        group: "Intimacy",
+        key: "intimacy.street_follow",
+        label: "Street Dates: Direct Follow",
+        help: "Women met on the street walk after Jason and get in and out of his car with direct orders. Read when she says yes. Off by default.",
+        get: street_follow::enabled,
+        set: street_follow::set_enabled,
+    });
+    register(Switch {
+        group: "Intimacy",
+        key: "intimacy.scene_prompts",
+        label: "Scene Controls On Screen",
+        help: "Keep the end, next stage and next animation controls on the bottom right during a scene. Off by default.",
+        get: scene_prompts::enabled,
+        set: scene_prompts::set_enabled,
+    });
+    register(Switch {
+        group: "Intimacy",
+        key: "intimacy.scene_panel",
+        label: "Scene Controls Panel",
+        help: "Show every control of the scene in a small panel on the bottom right, with your own keys or buttons. Needs VISE; without it the three on-screen controls are used. Off by default.",
+        get: scene_panel::enabled,
+        set: scene_panel::set_enabled,
+    });
+    register_saved_choice(
+        Choice {
+            group: "Intimacy",
+            key: "intimacy.scene_panel.controls",
+            label: "Panel Controls",
+            help: "Which controls the panel shows. Auto follows the keyboard or the controller, whichever you used last.",
+            values: || ["Auto", "Keyboard", "Controller"].map(str::to_owned).to_vec(),
+            get: scene_panel::controls,
+            set: scene_panel::set_controls,
+        },
+        &["auto", "keyboard", "controller"],
+    );
+    register(Switch {
+        group: "Intimacy",
+        key: "intimacy.pause_menu",
+        label: "VISF Settings In The Pause Menu",
+        help: "Keep this VISF Settings page when other mods such as Custom Radio use the pause menu too. Read when the game starts. If you turn it off, turn it back on in mods.ini. Off by default.",
+        get: bbc_mods::pause_entries::menu_enabled,
+        set: bbc_mods::pause_entries::set_menu_enabled,
+    });
+    register(Switch {
+        group: "Intimacy",
+        key: "intimacy.focus_prompts",
+        label: "Options On Focus (E)",
+        help: "Hold aim on someone with empty hands to get the mod's option next to Greet: Flirt, or spend time and send home. Those no longer show by themselves. With a controller it needs 'Focus: Choose Without A Dialog'. Off by default.",
+        get: focus::enabled,
+        set: focus::set_enabled,
+    });
+    register(Switch {
+        group: "Intimacy",
+        key: "intimacy.focus_direct",
+        label: "Focus: Choose Without A Dialog",
+        help: "With Options On Focus: the choices of the dialog are the options themselves, and next to a wall, furniture or a parked car they use it. Inside a car hold X or R for a seat, then choose; both stay seated afterwards. Off by default.",
+        get: focus::direct,
+        set: focus::set_direct,
+    });
+    register(Switch {
+        group: "Intimacy",
+        key: "intimacy.scene_refill",
+        label: "Refill Health And Focus After A Scene",
+        help: "When a scene of 10 seconds or more ends, your own health and focus are filled. Not during missions. Off by default.",
+        get: after_scene::refill_enabled,
+        set: after_scene::set_refill,
+    });
+    register(Switch {
+        group: "Intimacy",
+        key: "intimacy.modal_names",
+        label: "Partner Name In The Dialog",
+        help: "The partner dialog shows the name of who it is about, and says Mandy only for Mandy. Off by default.",
+        get: native_ui::modal_names,
+        set: native_ui::set_modal_names,
+    });
+    register(Switch {
+        group: "Intimacy",
+        key: "intimacy.pester_photos",
+        label: "Pester Photos & App Icons",
+        help: "Show the pictures in mods/intimacy/pester and mods/intimacy/apps through VISE. Off by default.",
+        get: photos::enabled,
+        set: photos::set_enabled,
+    });
+    register(Switch {
+        group: "Intimacy",
         key: "intimacy.strangers",
         label: "Strangers (Jason's Phone)",
         help: "Save contacts after Jason flirts. Takes one portrait from the game window only. Stored on this PC. Turn off to hide the app and stop saving.",
@@ -2492,14 +2650,8 @@ fn register_switches() {
         group: "Intimacy",
         key: "intimacy.key_preset",
         label: "KB+M Preset",
-        help: "Switch all VISF keyboard & mouse binds at once (Default Full KB, TKL/60% without Numpad, VODKA-Safe without F7/F10, or Custom in intimacy-keys.ini / BBC Mod Manager).",
-        values: || vec![
-            keybinds::Preset::Default.label().to_owned(),
-            keybinds::Preset::Tkl.label().to_owned(),
-            keybinds::Preset::VodkaSafe.label().to_owned(),
-            keybinds::Preset::VodkaTkl.label().to_owned(),
-            keybinds::Preset::Custom.label().to_owned(),
-        ],
+        help: "Switch all VISF keyboard & mouse binds at once (Default Full KB, TKL/60% without Numpad, VODKA-Safe without F7/F10). Custom (your keys) brings your own keys back.",
+        values: keybinds::preset_values,
         get: || keybinds::current().preset as usize,
         set: |i| keybinds::apply_preset(keybinds::Preset::from_choice_idx(i)),
     });
@@ -2649,6 +2801,33 @@ fn register_switches() {
         values: || keybinds::pad_choice_values(keybinds::PadAction::MoveMod),
         get: || keybinds::pad_choice_get(keybinds::PadAction::MoveMod),
         set: |i| keybinds::pad_choice_set(keybinds::PadAction::MoveMod, i),
+    });
+    register_choice(Choice {
+        group: "Intimacy",
+        key: "intimacy.pad_focus_use",
+        label: "Pad: Focus First Option",
+        help: "Controller button for the first option on the person you focus on, with 'Focus: Choose Without A Dialog'.",
+        values: || keybinds::pad_choice_values(keybinds::PadAction::FocusUse),
+        get: || keybinds::pad_choice_get(keybinds::PadAction::FocusUse),
+        set: |i| keybinds::pad_choice_set(keybinds::PadAction::FocusUse, i),
+    });
+    register_choice(Choice {
+        group: "Intimacy",
+        key: "intimacy.pad_focus_second",
+        label: "Pad: Focus Second Option",
+        help: "Controller button for the second option on the person you focus on, with 'Focus: Choose Without A Dialog'.",
+        values: || keybinds::pad_choice_values(keybinds::PadAction::FocusSecond),
+        get: || keybinds::pad_choice_get(keybinds::PadAction::FocusSecond),
+        set: |i| keybinds::pad_choice_set(keybinds::PadAction::FocusSecond, i),
+    });
+    register_choice(Choice {
+        group: "Intimacy",
+        key: "intimacy.pad_focus_send_home",
+        label: "Pad: Focus Send Home (Hold)",
+        help: "Controller button held for one second for 'Send Home' on the person you focus on, with 'Focus: Choose Without A Dialog'.",
+        values: || keybinds::pad_choice_values(keybinds::PadAction::FocusHome),
+        get: || keybinds::pad_choice_get(keybinds::PadAction::FocusHome),
+        set: |i| keybinds::pad_choice_set(keybinds::PadAction::FocusHome, i),
     });
     register_choice(Choice {
         group: "Intimacy",
@@ -2803,6 +2982,39 @@ fn register_switches() {
         get: || keybinds::choice_get(keybinds::Action::ErectDown),
         set: |i| keybinds::choice_set(keybinds::Action::ErectDown, i),
     });
+    // Fork: the rest of the keys, so that nothing needs a Numpad.
+    macro_rules! key_row {
+        ($key:literal, $label:literal, $action:ident, $help:literal) => {
+            register_choice(Choice {
+                group: "Intimacy",
+                key: concat!("intimacy.key_", $key),
+                label: concat!("KB+M: ", $label),
+                help: $help,
+                values: || keybinds::choice_values(keybinds::Action::$action),
+                get: || keybinds::choice_get(keybinds::Action::$action),
+                set: |i| keybinds::choice_set(keybinds::Action::$action, i),
+            });
+        };
+    }
+    key_row!("nudge_target", "Choose Who To Move", NudgeTarget, "Key to choose who the position keys move: both, you or your partner.");
+    key_row!("nudge_left", "Move Left", NudgeLeft, "Key to move the scene, or whoever is chosen, to the left.");
+    key_row!("nudge_right", "Move Right", NudgeRight, "Key to move the scene, or whoever is chosen, to the right.");
+    key_row!("nudge_forward", "Move Forward", NudgeForward, "Key to move the scene, or whoever is chosen, forward.");
+    key_row!("nudge_back", "Move Back", NudgeBack, "Key to move the scene, or whoever is chosen, back.");
+    key_row!("nudge_up", "Move Up", NudgeUp, "Key to move the scene, or whoever is chosen, up.");
+    key_row!("nudge_down", "Move Down", NudgeDown, "Key to move the scene, or whoever is chosen, down.");
+    key_row!("nudge_rot_left", "Rotate Left", NudgeRotLeft, "Key to turn the scene, or whoever is chosen, to the left.");
+    key_row!("nudge_rot_right", "Rotate Right", NudgeRotRight, "Key to turn the scene, or whoever is chosen, to the right.");
+    key_row!("cam_yaw_left", "Look Left", CamYawLeft, "Key held to turn the scene camera to the left. The mouse does it too.");
+    key_row!("cam_yaw_right", "Look Right", CamYawRight, "Key held to turn the scene camera to the right. The mouse does it too.");
+    key_row!("cam_pitch_up", "Look Up", CamPitchUp, "Key held to raise the scene camera. The mouse does it too.");
+    key_row!("cam_pitch_down", "Look Down", CamPitchDown, "Key held to lower the scene camera. The mouse does it too.");
+    key_row!("cam_zoom_in", "Zoom In", CamZoomIn, "Key held to bring the scene camera closer. The mouse wheel does it too.");
+    key_row!("cam_zoom_out", "Zoom Out", CamZoomOut, "Key held to take the scene camera away. The mouse wheel does it too.");
+    key_row!("fold_panel", "Hide / Show Controls", FoldPanel, "Key to fold the scene controls panel into one line and back.");
+    key_row!("focus_use", "Focus: Spend Time / Flirt", FocusUse, "Key for 'Spend Time' or 'Flirt' on the person you focus on. Only keys the game has an icon for.");
+    key_row!("focus_second", "Focus: Second Option", FocusSecond, "Key for the second option on the person you focus on, with 'Focus: Choose Without A Dialog'. Only keys the game has an icon for.");
+    key_row!("focus_send_home", "Focus: Send Home (Hold)", FocusHome, "Key held for one second for 'Send Home' on the person you focus on. Only keys the game has an icon for.");
 }
 
 /// Installs the Intimacy Framework hooks before the title starts.
@@ -3510,5 +3722,405 @@ mod tests {
         assert!(med > low + 40 && med < 170, "expected balanced medium rumble, got {med}");
         assert_eq!(high, 220);
         assert_eq!(compute_rumble_intensity(3, 300.0), 255);
+    }
+}
+
+/// Fork: the box the partner key opens, about `person`.
+fn open_partner_box(player: usize, person: adult::Person, in_house: bool) {
+    let ped = person.ped;
+    let is_lucia = rva::is_lucia_ped(player);
+    let names = native_ui::modal_names() && !rva::is_mandy_ped(ped);
+    if in_house {
+        undress::request_freeze_for_modal(player, ped);
+        mandy_sink::set_mission_paused(true);
+        if names {
+            native_ui::open_partner_modal(person, partner_name(ped), false, true);
+        } else {
+            native_ui::open_kitchen_choice_modal(person, true);
+        }
+    } else if names {
+        native_ui::open_partner_modal(person, partner_name(ped), is_lucia, false);
+    } else if is_lucia {
+        let name = if rva::is_jason_ped(ped) { "Jason" } else { bootycall::active_companion_name() };
+        native_ui::open_companion_crib_choice_modal(person, name, false, true);
+    } else if rva::is_lucia_ped(ped) {
+        native_ui::open_companion_crib_choice_modal(person, "Lucia", false, false);
+    } else {
+        native_ui::open_kitchen_choice_modal(person, false);
+    }
+}
+
+/// Fork: the name of `ped`, when the mod knows it.
+fn partner_name(ped: usize) -> Option<&'static str> {
+    if rva::is_jason_ped(ped) {
+        Some("Jason")
+    } else if rva::is_lucia_ped(ped) {
+        Some("Lucia")
+    } else if rva::is_mandy_ped(ped) {
+        Some("Mandy")
+    } else {
+        (bootycall::active_companion_ped() == Some(ped)).then(bootycall::active_companion_name)
+    }
+}
+
+#[cfg(test)]
+mod partner_box_tests {
+    use super::*;
+    use native_ui::{TXT_CRIB_BODY, TXT_ESCORT_BODY, TXT_ESCORT_TITLE, TXT_KITCHEN_BODY, TXT_KITCHEN_TITLE};
+
+    fn open(i: usize, in_house: bool) -> (u32, u32) {
+        native_ui::dismiss_kitchen_choice_modal();
+        open_partner_box(sim::ped(0), adult::pin(sim::ped(i), "t").unwrap(), in_house);
+        undress::last_queued_modal().unwrap()
+    }
+    fn said() -> [String; 2] {
+        native_ui::sim_modal::texts()
+    }
+
+    #[test]
+    fn mandy_only_for_mandy() {
+        sim::isolated("partner_box_tests::mandy_only_for_mandy", || {
+            let kitchen = (TXT_KITCHEN_TITLE, TXT_KITCHEN_BODY);
+            let named = (TXT_ESCORT_TITLE, TXT_ESCORT_BODY);
+            // Off: as it always was, Mandy for everybody.
+            assert_eq!(open(1, false), kitchen);
+            assert_eq!(open(1, true), kitchen);
+
+            native_ui::set_modal_names(true);
+            assert_eq!(open(1, false), named);
+            assert_eq!(said(), ["INTIMACY", "How do you want to spend time together?"]);
+            assert_eq!(open(1, true), named);
+            assert_eq!(native_ui::take_partner(), Some(sim::ped(1)));
+            native_ui::dismiss_kitchen_choice_modal();
+
+            bootycall::request_adopt_live_companion(sim::ped(1), "Valeria", false);
+            for t in [1_000, 1_200, 1_400] {
+                unsafe { bootycall::pump_script_thread_locked(t) };
+            }
+            assert_eq!(open(1, false), named);
+            assert_eq!(said()[0], "VALERIA");
+            native_ui::dismiss_kitchen_choice_modal();
+            bootycall::spend_time_with(sim::ped(1));
+            assert_eq!(said(), ["VALERIA", "How do you want to spend time together?"]);
+
+            sim::set_model_key(rva::MANDY_MODEL_KEY);
+            assert_eq!(open(1, false), kitchen, "she is Mandy");
+            assert_ne!(open(1, false).1, TXT_CRIB_BODY);
+        });
+    }
+}
+
+#[cfg(test)]
+fn sim_scene(on: bool) {
+    SCENE_ACTIVE.store(on, Ordering::Release);
+}
+
+#[cfg(test)]
+fn sim_kbm(on: bool) {
+    ACTIVE_INPUT_KBM.store(on, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+mod fork_switch_tests {
+    use super::*;
+
+    fn state() -> [bool; 10] {
+        [
+            flirt::hold_enabled(),
+            street_follow::enabled(),
+            scene_prompts::enabled(),
+            photos::enabled(),
+            focus::enabled(),
+            native_ui::modal_names(),
+            scene_panel::enabled(),
+            bbc_mods::pause_entries::menu_enabled(),
+            focus::direct(),
+            after_scene::refill_enabled(),
+        ]
+    }
+
+    /// The fork's switches are read from `mods.ini` when the mod registers them, with no menu around.
+    fn check(name: &str, ini: &str, expect: [bool; 10]) {
+        if std::env::var("VISF_INI_CASE").as_deref() == Ok(name) {
+            assert_eq!(state(), [false; 10], "off before mods.ini is read");
+            register_switches();
+            assert_eq!(state(), expect);
+            return;
+        }
+        let path = std::env::temp_dir().join(format!("visf-{}-{}.ini", std::process::id(), name.replace(':', "_")));
+        std::fs::write(&path, ini).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact", "--test-threads=1", "--nocapture"])
+            .env("VISF_INI_CASE", name)
+            .env("BBC_MODS_INI", &path)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn off_when_not_in_the_file() {
+        check("fork_switch_tests::off_when_not_in_the_file", "; x\nintimacy.enabled = 1\n", [false; 10]);
+    }
+
+    #[test]
+    fn on_from_the_file() {
+        check(
+            "fork_switch_tests::on_from_the_file",
+            "intimacy.enabled = 1\nintimacy.scene_prompts = 1\nintimacy.flirt_hold = 1\nintimacy.street_follow = 1\nintimacy.pester_photos = 1\nintimacy.focus_prompts = 1\nintimacy.modal_names = 1\nintimacy.scene_panel = 1\nintimacy.pause_menu = 1\nintimacy.focus_direct = 1\nintimacy.scene_refill = 1\n",
+            [true; 10],
+        );
+    }
+
+    #[test]
+    fn each_one_on_its_own() {
+        check("fork_switch_tests::each_one_on_its_own", "intimacy.flirt_hold = 1\nintimacy.street_follow = 0\n", [true, false, false, false, false, false, false, false, false, false]);
+    }
+
+    #[test]
+    fn photos_alone() {
+        check("fork_switch_tests::photos_alone", "intimacy.pester_photos = 1\n", [false, false, false, true, false, false, false, false, false, false]);
+    }
+
+    #[test]
+    fn focus_alone() {
+        check("fork_switch_tests::focus_alone", "intimacy.focus_prompts = 1\n", [false, false, false, false, true, false, false, false, false, false]);
+    }
+
+    #[test]
+    fn panel_alone() {
+        check("fork_switch_tests::panel_alone", "intimacy.scene_panel = 1\n", [false, false, false, false, false, false, true, false, false, false]);
+    }
+
+    #[test]
+    fn pause_menu_alone() {
+        check("fork_switch_tests::pause_menu_alone", "intimacy.pause_menu = 1\n", [false, false, false, false, false, false, false, true, false, false]);
+    }
+
+    #[test]
+    fn direct_alone() {
+        check("fork_switch_tests::direct_alone", "intimacy.focus_direct = 1\n", [false, false, false, false, false, false, false, false, true, false]);
+    }
+
+    #[test]
+    fn refill_alone() {
+        check("fork_switch_tests::refill_alone", "intimacy.scene_refill = 1\n", [false, false, false, false, false, false, false, false, false, true]);
+    }
+
+    /// Runs the test `name` again in a process of its own, with these files.
+    fn with_files(name: &str, keys: &str, mods: &str) {
+        let dir = std::env::temp_dir().join(format!("visf-keys-{}-{}", std::process::id(), name.replace(':', "_")));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("keys.ini"), keys).unwrap();
+        std::fs::write(dir.join("mods.ini"), mods).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([name, "--exact", "--test-threads=1", "--nocapture"])
+            .env("VISF_INI_CASE", name)
+            .env("BBC_MODS_INI", dir.join("mods.ini"))
+            .env("BBC_INTIMACY_KEYS_INI", dir.join("keys.ini"))
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    fn file(var: &str) -> String {
+        std::fs::read_to_string(std::env::var(var).unwrap()).unwrap()
+    }
+    fn choice(key: &str) -> bbc_mods::switches::ChoiceEntry {
+        let tabs = bbc_mods::switches::tabs();
+        *tabs.iter().find(|(g, _, _)| *g == "Intimacy").unwrap().2.iter().find(|c| c.key == key).unwrap()
+    }
+    fn shown(key: &str) -> String {
+        let c = choice(key);
+        c.values()[c.get()].clone()
+    }
+    fn pick(key: &str, value: &str) {
+        let i = choice(key).values().iter().position(|v| v == value).unwrap_or_else(|| panic!("{key} has no {value}: {:?}", choice(key).values()));
+        assert!(bbc_mods::switches::set_choice(key, i));
+    }
+
+    /// The user's own keys survive every row and every preset, and his file its comments.
+    #[test]
+    fn own_keys_come_back_from_the_menu() {
+        const NAME: &str = "fork_switch_tests::own_keys_come_back_from_the_menu";
+        const KEYS: &str = "; my keys\r\npreset = vodka_safe\r\nquick_start = F12\r\nopen_modal = F11\r\n\r\nof.another = x\r\n";
+        if std::env::var("VISF_INI_CASE").as_deref() != Ok(NAME) {
+            return with_files(NAME, KEYS, "intimacy.enabled = 1\r\n");
+        }
+        let keys = || file("BBC_INTIMACY_KEYS_INI");
+        keybinds::init();
+        register_switches();
+        assert_eq!(keys(), KEYS);
+        // One row, away and back.
+        pick("intimacy.key_quick_start", "F8");
+        assert_eq!(keys(), KEYS.replace("= F12", "= F8"));
+        assert_eq!(shown("intimacy.key_quick_start"), "F8");
+        pick("intimacy.key_quick_start", "Custom (F12)");
+        assert_eq!(keys(), KEYS);
+        // Through every preset and back.
+        for (preset, id, quick, open, fold) in [
+            ("VODKA + TKL", "vodka_tkl", "F8", "F5", "N"),
+            ("VODKA-Safe (No F7/F10)", "vodka_safe", "F8", "F5", "NumpadDec"),
+            ("TKL / 60% (No Numpad)", "tkl", "F8", "F7", "N"),
+            ("Default (Full KB)", "default", "F8", "F7", "NumpadDec"),
+        ] {
+            pick("intimacy.key_preset", preset);
+            assert_eq!(shown("intimacy.key_preset"), preset);
+            assert_eq!([shown("intimacy.key_quick_start"), shown("intimacy.key_open_modal"), shown("intimacy.key_fold_panel")], [quick, open, fold]);
+            assert_eq!(keys(), KEYS.replace("vodka_safe", id).replace("F12", quick).replace("F11", open));
+        }
+        pick("intimacy.key_preset", "Custom (your keys)");
+        assert_eq!(keys(), KEYS);
+        assert_eq!([shown("intimacy.key_quick_start"), shown("intimacy.key_open_modal")], ["Custom (F12)", "F11"]);
+        // Keys changed from the menu are his own too.
+        pick("intimacy.key_cycle_outfit", "U");
+        pick("intimacy.key_preset", "TKL / 60% (No Numpad)");
+        pick("intimacy.key_preset", "Custom (your keys)");
+        assert_eq!(keys(), format!("{KEYS}cycle_outfit = U\r\n"));
+        // The controller's rows go through the same file.
+        pick("intimacy.controller_swap", "Swapped (R1/RB Actions / L1/LB Move)");
+        assert_eq!(keys(), format!("{KEYS}cycle_outfit = U\r\ncontroller_swap_modifiers = 1\r\n"));
+        assert_eq!(shown("intimacy.pad_end_scene"), "R1/RB+Circle/B");
+        // F12 taken by another row is not on offer until it is free.
+        pick("intimacy.key_quick_start", "F8");
+        pick("intimacy.key_open_modal", "F12");
+        assert!(!choice("intimacy.key_quick_start").values().iter().any(|v| v.contains("F12")));
+        pick("intimacy.key_open_modal", "F11");
+        pick("intimacy.key_quick_start", "Custom (F12)");
+        assert_eq!(keys(), format!("{KEYS}cycle_outfit = U\r\ncontroller_swap_modifiers = 1\r\n"));
+    }
+
+    /// Without a Numpad: with the preset, and also key by key from the usual ones.
+    #[test]
+    fn every_key_can_leave_the_numpad() {
+        const NAME: &str = "fork_switch_tests::every_key_can_leave_the_numpad";
+        if std::env::var("VISF_INI_CASE").as_deref() != Ok(NAME) {
+            return with_files(NAME, "preset = vodka_safe\r\n", "intimacy.enabled = 1\r\n");
+        }
+        use keybinds::Action;
+        keybinds::init();
+        keybinds::sim_vodka_icons();
+        register_switches();
+        let numpad = |kp: keybinds::KeyPair| [kp.0, kp.1].iter().any(|c| (0x60..=0x6F).contains(&c.key));
+        let left = || Action::ALL.iter().copied().filter(|&a| numpad(keybinds::current().get(a))).collect::<Vec<_>>();
+        let row = |a: Action| if a == Action::MoveMod { "intimacy.key_move_mod".to_owned() } else { format!("intimacy.key_{}", a.ini_key()) };
+        assert_eq!(choice("intimacy.key_preset").values().len(), 4, "no keys of his own yet");
+        for a in left() {
+            let values = choice(&row(a)).values();
+            let free = values.iter().find(|v| !v.contains("Numpad") && *v != "None").unwrap_or_else(|| panic!("{a:?}: {values:?}")).clone();
+            pick(&row(a), &free);
+        }
+        assert_eq!(left(), []);
+        pick("intimacy.key_preset", "VODKA-Safe (No F7/F10)");
+        assert!(!left().is_empty());
+        pick("intimacy.key_preset", "VODKA + TKL");
+        assert_eq!(left(), []);
+        // Every action has its row, with something to change to, and no row ever offers a clash.
+        for &a in Action::ALL {
+            let n = choice(&row(a)).values().len();
+            assert!(n >= 3, "{a:?} has {n}");
+            for i in 0..n {
+                let c = choice(&row(a));
+                if i < c.values().len() {
+                    c.set(i);
+                }
+                let b = keybinds::current();
+                for &x in Action::ALL {
+                    assert_eq!(b.taken_by(x, b.get(x)), None, "{a:?} {i} {x:?}");
+                }
+                let [u, s, h] = [Action::FocusUse, Action::FocusSecond, Action::FocusHome].map(|a| b.get(a));
+                assert!(u != s && s != h && u != h);
+            }
+        }
+    }
+
+    /// Two actions with one key, by hand in the file: it is said, and nothing is written.
+    #[test]
+    fn a_shared_key_is_said_and_a_bad_one_left_in_the_file() {
+        const NAME: &str = "fork_switch_tests::a_shared_key_is_said_and_a_bad_one_left_in_the_file";
+        const KEYS: &str = "preset = vodka_safe\ncycle_outfit = NumpadDec\nfocus_use = F5\nspend_time = Alt+G\n";
+        if std::env::var("VISF_INI_CASE").as_deref() != Ok(NAME) {
+            return with_files(NAME, KEYS, "intimacy.enabled = 1\r\n");
+        }
+        keybinds::init();
+        register_switches();
+        assert_eq!(shown("intimacy.key_cycle_outfit"), "Custom (NumpadDec) - ALSO Hide / Show Controls");
+        assert_eq!(shown("intimacy.key_fold_panel"), "NumpadDec - ALSO Cycle Outfit");
+        assert_eq!(shown("intimacy.key_focus_use"), "E");
+        assert_eq!(shown("intimacy.key_spend_time"), "Game Prompt (Default)");
+        assert_eq!(file("BBC_INTIMACY_KEYS_INI"), KEYS);
+        pick("intimacy.key_fold_panel", "N");
+        assert_eq!(shown("intimacy.key_cycle_outfit"), "Custom (NumpadDec)");
+        assert_eq!(file("BBC_INTIMACY_KEYS_INI"), format!("{KEYS}fold_panel = N\n"), "the rest as he wrote it");
+    }
+
+    /// "Panel Controls" is kept between runs; the other rows with several values are not written.
+    #[test]
+    fn panel_controls_are_kept() {
+        const NAME: &str = "fork_switch_tests::panel_controls_are_kept";
+        const MODS: &str = "; notes\r\nintimacy.scene_panel = 1\r\nintimacy.scene_panel.controls = Controller\r\nof.another = x\r\n";
+        if std::env::var("VISF_INI_CASE").as_deref() != Ok(NAME) {
+            return with_files(NAME, "preset = vodka_safe\r\n", MODS);
+        }
+        let mods = || {
+            std::thread::sleep(Duration::from_millis(900));
+            file("BBC_MODS_INI")
+        };
+        assert_eq!(scene_panel::controls(), 0, "Auto unless the file says so");
+        register_switches();
+        assert_eq!(shown("intimacy.scene_panel.controls"), "Controller");
+        assert_eq!(mods(), MODS);
+        let row = "intimacy.flirt_difficulty";
+        let c = choice(row);
+        assert!(bbc_mods::switches::set_choice(row, (c.get() + 1) % c.values().len()));
+        assert_eq!(mods(), MODS);
+        pick("intimacy.scene_panel.controls", "Auto");
+        assert_eq!(mods(), MODS.replace("= Controller", "= auto"));
+        pick("intimacy.scene_panel.controls", "Keyboard");
+        assert_eq!(mods(), MODS.replace("= Controller", "= keyboard"));
+    }
+
+    /// The keys and switches files as the user has them: going through every row of the menu writes
+    /// nothing, and changing a switch leaves the keys alone.
+    #[test]
+    fn the_menu_shows_hand_set_keys_and_does_not_touch_them() {
+        const NAME: &str = "fork_switch_tests::the_menu_shows_hand_set_keys_and_does_not_touch_them";
+        const KEYS: &str = "; my keys\r\npreset = vodka_safe\r\nquick_start = F12\r\nopen_modal = F11\r\n";
+        const MODS: &str = "; notes\r\nintimacy.enabled = 1\r\nintimacy.flirt_hold = 1\r\nof.another = x\r\n";
+        if std::env::var("VISF_INI_CASE").as_deref() != Ok(NAME) {
+            return with_files(NAME, KEYS, MODS);
+        }
+        use bbc_mods::switches;
+        let files = || (file("BBC_INTIMACY_KEYS_INI"), file("BBC_MODS_INI"));
+        let wait = || std::thread::sleep(Duration::from_millis(900));
+        keybinds::init();
+        register_switches();
+        for _ in 0..2 {
+            for (_, list, choices) in switches::tabs() {
+                for s in list {
+                    assert!(switches::set(s.key, s.get()));
+                }
+                for c in choices {
+                    let n = c.values().len();
+                    assert!(c.get() < n || c.key == "intimacy.pack", "{} has a row for its value", c.key);
+                    let _ = switches::set_choice(c.key, c.get());
+                }
+            }
+        }
+        wait();
+        assert_eq!(files(), (KEYS.to_owned(), MODS.to_owned()));
+        assert_eq!(shown("intimacy.key_quick_start"), "Custom (F12)");
+        assert_eq!(shown("intimacy.key_open_modal"), "F11");
+        assert_eq!(shown("intimacy.key_preset"), "Custom (your keys)");
+        assert_eq!(shown("intimacy.key_fold_panel"), "NumpadDec");
+
+        assert!(switches::set("intimacy.flirt_hold", false));
+        wait();
+        assert_eq!(files(), (KEYS.to_owned(), MODS.replace("flirt_hold = 1", "flirt_hold = 0")));
+        assert!(!switches::tabs().iter().any(|(_, s, c)| s.iter().any(|s| s.key.contains("adult")) || c.iter().any(|c| c.key.contains("adult"))));
     }
 }

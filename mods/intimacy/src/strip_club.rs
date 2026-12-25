@@ -1286,6 +1286,7 @@ pub fn start_apartment_lap_dance(
         || client_ped == 0
         || !is_ped_live(client_ped)
         || is_ped_dead_or_dying(client_ped)
+        || !crate::adult::ok(client_ped, "private dance")
     {
         return false;
     }
@@ -1760,7 +1761,7 @@ fn scan_nearest_club_patron(
         if declined.iter().any(|&(p, until)| p == ped && now_ms < until) {
             return;
         }
-        if !is_ped_male_human(ped) {
+        if !is_ped_male_human(ped) || !crate::adult::ok(ped, "club client") {
             return;
         }
         if best.is_none_or(|(_, _, bd)| d < bd) {
@@ -2174,7 +2175,11 @@ pub fn tick_frame(game_foreground: bool, game_paused: bool, scene_active: bool) 
                     KitchenChoice::Bikini | KitchenChoice::Nude => {
                         let vip_upfront = choice == KitchenChoice::Nude;
                         let ped = st.client_ped;
-                        if ped != 0 && is_ped_live(ped) && !is_ped_dead_or_dying(ped) {
+                        if ped != 0
+                            && is_ped_live(ped)
+                            && !is_ped_dead_or_dying(ped)
+                            && crate::adult::ok(ped, "private dance")
+                        {
                             let already_in_booth = st.pre_booth_return.is_some();
                             let chosen: Option<(&'static str, FurnitureTarget)> = if already_in_booth {
                                 st.active_vip_seat.map(|s| {
@@ -2769,7 +2774,7 @@ pub fn tick_frame(game_foreground: bool, game_paused: bool, scene_active: bool) 
                     if st.crowd.iter().any(|c| c.ped == ped) || found_new.iter().any(|&(_, p)| p == ped) {
                         return;
                     }
-                    if is_ped_male_human(ped) {
+                    if is_ped_male_human(ped) && crate::adult::ok(ped, "club crowd") {
                         found_new.push((d, ped));
                     }
                 });
